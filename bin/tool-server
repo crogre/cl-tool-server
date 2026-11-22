@@ -3,19 +3,23 @@
 #   --repl          serve from a background thread and give this terminal a
 #                   REPL into the live image (in package tool-server-user)
 #   --slynk[=PORT]  also start slynk on localhost PORT (default 4005)
+#   --detach        leave the terminal it was started from, for running in the
+#                   background (nohup bin/tool-server --detach &)
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-usage() { echo "usage: $0 [--repl] [--slynk[=PORT]]" >&2; exit 2; }
+usage() { echo "usage: $0 [--repl] [--slynk[=PORT]] [--detach]" >&2; exit 2; }
 
 mode=serve
 slynk=
+detach='(progn)'
 for arg in "$@"; do
   case "$arg" in
     --repl) mode=repl ;;
     --slynk) slynk=4005 ;;
     --slynk=*) slynk=${arg#--slynk=} ;;
+    --detach) detach='(tool-server:detach-from-terminal)' ;;
     *) usage ;;
   esac
 done
@@ -34,5 +38,5 @@ if [ "$mode" = repl ]; then
     --eval '(tool-server:start)' --eval "$start_slynk" --eval '(in-package #:tool-server-user)'
 else
   exec sbcl --noinform --non-interactive --eval "$load_asdf" --eval "$load_system" \
-    --eval "$start_slynk" --eval '(tool-server:serve)'
+    --eval "$detach" --eval "$start_slynk" --eval '(tool-server:serve)'
 fi

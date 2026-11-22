@@ -342,6 +342,18 @@ client sent nothing."
     (unless (eq thread sb-thread:*current-thread*)
       (sb-thread:join-thread thread :default nil))))
 
+(defun detach-from-terminal ()
+  "Start a new session, leaving the controlling terminal behind. A server
+started in the background from a shell is otherwise in a background process
+group of that terminal, and once the shell's job is gone the kernel refuses
+it terminal settings (EIO) when an interactive command runs on that very
+terminal. A process that already leads a session (under launchd or systemd)
+has no terminal to leave."
+  (handler-case (sb-posix:setsid)
+    (sb-posix:syscall-error (condition)
+      (unless (= (sb-posix:syscall-errno condition) sb-posix:eperm)
+        (log-message "setsid: ~A" condition)))))
+
 (defun serve (&key (path (default-socket-path)))
   "Entry point for bin/tool-server: start the server and block until it is
 stopped (by the shutdown command or ^C). Exits the process if it cannot start."

@@ -15,7 +15,7 @@
    #:terminal-closed #:display-width #:fit-to-width #:fit-spans-to-width
    #:terminal-suspend #:terminal-resume #:run-on-terminal
    ;; Server
-   #:start #:stop #:serve #:default-socket-path #:server-socket-path
+   #:start #:stop #:serve #:detach-from-terminal #:default-socket-path #:server-socket-path
    #:start-slynk #:stop-slynk))
 
 (defpackage #:tool-server-user

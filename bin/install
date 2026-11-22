@@ -165,7 +165,8 @@ elif ! server_answers; then
   if "$toolc" help 2>&1 | grep -q "protocol"; then
     die "an older tool server is running; stop it, or rerun with --restart"
   fi
-  (cd "$root" && nohup bin/tool-server >>"$log" 2>&1 &)
+  # No shell may stay between us and the server holding our stdout open.
+  (cd "$root" && exec nohup bin/tool-server --detach) </dev/null >>"$log" 2>&1 &
   ok "started the server in the background (log: $log); --service starts it at login"
 fi
 for _ in $(seq 1 120); do server_answers && break; sleep 0.5; done

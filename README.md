@@ -34,6 +34,7 @@ running, for example after a protocol change.
 ```sh
 make                          # builds bin/toolc
 bin/tool-server               # foreground server (or: bin/tool-server --repl)
+nohup bin/tool-server --detach &   # or in the background, free of this terminal
 bin/toolc help                # in another terminal
 bin/toolc install-shims ~/bin # symlink each command into a dir on PATH
 list-dir src                  # runs (list-dir "src") in the image
