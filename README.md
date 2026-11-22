@@ -6,6 +6,29 @@ cwd and environment over a unix socket and relays stdout, stderr and the exit
 status. A call costs about 3 ms, with no Lisp startup, and caches stay warm
 between calls.
 
+## Install
+
+```sh
+git clone https://github.com/crogre/cl-tool-server && cd cl-tool-server
+bin/install --service
+```
+
+`bin/install` needs sbcl, a C compiler and python3. It:
+
+- builds the client;
+- starts the server (`--service` runs it at login, with launchd on macOS or
+  systemd on Linux);
+- puts the command shims in `~/.local/bin` (`--bin DIR` picks another);
+- merges the agents board's hooks and permissions into
+  `~/.claude/settings.json`, after backing it up;
+- registers the `agents` MCP server with Claude Code;
+- binds `Alt a` in zellij to open `agents -i` in a floating pane.
+
+Each step checks what is already there, so rerunning it is safe. Use
+`--no-hooks`, `--no-mcp` or `--no-zellij` to skip a step, `--zellij-key KEY`
+to choose another key, and `--restart` to replace a server that's already
+running, for example after a protocol change.
+
 ## Quick start
 
 ```sh

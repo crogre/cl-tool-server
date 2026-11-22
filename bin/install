@@ -1,0 +1,225 @@
+#!/bin/sh
+# Set up the tool server and the agents board on this computer. Safe to rerun:
+# every step checks what is already there.
+#
+#   bin/install [--bin DIR] [--service] [--restart] [--zellij-key KEY]
+#               [--no-hooks] [--no-mcp] [--no-zellij]
+#
+#   --bin DIR         where the command shims go (default ~/.local/bin; put it on PATH)
+#   --service         run the server at login (launchd on macOS, systemd --user on Linux)
+#   --restart         stop a running server first, e.g. one too old for this client
+#   --zellij-key KEY  zellij key that opens the agents inbox (default "Alt a")
+#   --no-hooks        leave ~/.claude/settings.json alone
+#   --no-mcp          don't register the agents MCP server with Claude Code
+#   --no-zellij       don't add the zellij key
+#
+# Needs sbcl, a C compiler and python3; gh, zellij and claude for the parts
+# that use them. Honors CLAUDE_CONFIG_DIR, ZELLIJ_CONFIG_DIR and TOOL_SERVER_SOCKET.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin="$HOME/.local/bin"
+service=no restart=no hooks=yes mcp=yes zellij=yes key="Alt a"
+
+usage() { sed -n '4,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bin) [ $# -ge 2 ] || usage; bin=$2; shift ;;
+    --service) service=yes ;;
+    --restart) restart=yes ;;
+    --zellij-key) [ $# -ge 2 ] || usage; key=$2; shift ;;
+    --no-hooks) hooks=no ;;
+    --no-mcp) mcp=no ;;
+    --no-zellij) zellij=no ;;
+    -h|--help) usage ;;
+    *) echo "install: unknown option $1" >&2; usage ;;
+  esac
+  shift
+done
+mkdir -p "$bin"
+bin=$(cd "$bin" && pwd)
+
+ok() { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+note() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+die() { printf '  \033[31m✗\033[0m %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+for tool in sbcl make python3; do
+  have "$tool" || die "$tool is not installed"
+done
+
+# 1. The client
+(cd "$root" && make -s bin/toolc) || die "building bin/toolc failed"
+ok "built bin/toolc"
+
+# 2. The zellij key, which needs no server
+if [ "$zellij" = yes ]; then
+  if have zellij; then
+    config="${ZELLIJ_CONFIG_DIR:-$HOME/.config/zellij}/config.kdl"
+    result=$(python3 -I - "$config" "$key" "$bin/agents" <<'EOF'
+import os, sys
+path, key, agents = sys.argv[1:]
+binding = (f'        bind "{key}" {{\n'
+           f'            Run "{agents}" "-i" {{\n'
+           f'                floating true\n'
+           f'                hold_on_close false\n'
+           f'                name "agents"\n'
+           f'            }}\n'
+           f'        }}\n')
+text = open(path).read() if os.path.exists(path) else ""
+if f'"{agents}" "-i"' in text:
+    print("present")
+elif f'bind "{key}"' in text:
+    print("taken")
+else:
+    lines = text.splitlines(keepends=True)
+    at = next((i for i, line in enumerate(lines) if line.strip() == 'shared_except "locked" {'), None)
+    if at is not None:
+        lines.insert(at + 1, binding)
+        text = "".join(lines)
+    else:
+        text += ("\n" if text and not text.endswith("\n") else "") + \
+                'keybinds {\n    shared_except "locked" {\n' + binding + '    }\n}\n'
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w").write(text)
+    print("added")
+EOF
+)
+    case "$result" in
+      added) ok "zellij: $key opens the agents inbox in a floating pane ($config)" ;;
+      present) ok "zellij: the agents key is already set up" ;;
+      taken) note "zellij: $key is already bound in $config; pick another with --zellij-key" ;;
+    esac
+  else
+    note "zellij is not installed; skipped its key"
+  fi
+fi
+
+# 3. The server
+toolc="$root/bin/toolc"
+server_answers() { "$toolc" help >/dev/null 2>&1; }
+log_dir="$HOME/Library/Logs"; [ "$(uname -s)" = Darwin ] || log_dir="${XDG_STATE_HOME:-$HOME/.local/state}"
+mkdir -p "$log_dir"
+log="$log_dir/tool-server.log"
+
+if [ "$restart" = yes ]; then
+  if pkill -f "tool-server:serve" 2>/dev/null; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "tool-server:serve" >/dev/null || break; sleep 0.5; done
+    ok "stopped the running server"
+  fi
+fi
+
+if [ "$service" = yes ]; then
+  case "$(uname -s)" in
+    Darwin)
+      plist="$HOME/Library/LaunchAgents/local.tool-server.plist"
+      mkdir -p "$(dirname "$plist")"
+      # launchd gives agents neither the shell's PATH nor TMPDIR, and the
+      # socket's default path lives in TMPDIR.
+      cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.tool-server</string>
+  <key>ProgramArguments</key><array><string>$root/bin/tool-server</string></array>
+  <key>WorkingDirectory</key><string>$root</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$PATH</string>
+    <key>TMPDIR</key><string>$(getconf DARWIN_USER_TEMP_DIR)</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+EOF
+      launchctl bootout "gui/$(id -u)/local.tool-server" 2>/dev/null || true
+      launchctl bootstrap "gui/$(id -u)" "$plist" || die "launchctl could not load $plist"
+      ok "the server starts at login (launchd: $plist)"
+      ;;
+    *)
+      unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tool-server.service"
+      mkdir -p "$(dirname "$unit")"
+      cat >"$unit" <<EOF
+[Unit]
+Description=tool-server
+
+[Service]
+ExecStart=$root/bin/tool-server
+WorkingDirectory=$root
+Environment=PATH=$PATH
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now tool-server.service || die "systemctl could not start $unit"
+      ok "the server starts at login (systemd: $unit)"
+      ;;
+  esac
+elif ! server_answers; then
+  if "$toolc" help 2>&1 | grep -q "protocol"; then
+    die "an older tool server is running; stop it, or rerun with --restart"
+  fi
+  (cd "$root" && nohup bin/tool-server >>"$log" 2>&1 &)
+  ok "started the server in the background (log: $log); --service starts it at login"
+fi
+for _ in $(seq 1 120); do server_answers && break; sleep 0.5; done
+server_answers || die "the server does not answer; see $log"
+"$toolc" reload >/dev/null 2>&1 || true
+ok "the server answers"
+
+# 4. Command shims
+"$toolc" install-shims "$bin" | sed 's/^/    /'
+ok "command shims are in $bin"
+case ":$PATH:" in
+  *":$bin:"*) ;;
+  *) note "$bin is not on PATH; add it, or agents can't run agent-status" ;;
+esac
+
+# 5. Claude Code hooks
+if [ "$hooks" = yes ]; then
+  settings="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+  "$toolc" agents --print-hooks | python3 -I -c '
+import json, os, sys
+path, bin = sys.argv[1:]
+fragment = json.load(sys.stdin)
+mine = lambda command: command.endswith("agent-hook 2>/dev/null || true")
+settings = json.load(open(path)) if os.path.exists(path) else {}
+if os.path.exists(path) and not os.path.exists(path + ".before-agents"):
+    open(path + ".before-agents", "w").write(open(path).read())
+hooks = settings.setdefault("hooks", {})
+for event, groups in fragment["hooks"].items():
+    for group in groups:
+        for hook in group["hooks"]:
+            hook["command"] = os.path.join(bin, hook["command"])
+    kept = [g for g in hooks.get(event, []) if not any(mine(h.get("command", "")) for h in g.get("hooks", []))]
+    hooks[event] = kept + groups
+allow = settings.setdefault("permissions", {}).setdefault("allow", [])
+allow.extend(rule for rule in fragment["permissions"]["allow"] if rule not in allow)
+os.makedirs(os.path.dirname(path), exist_ok=True)
+open(path, "w").write(json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+' "$settings" "$bin"
+  ok "Claude Code hooks feed the agents board ($settings; new sessions pick them up)"
+fi
+
+# 6. The MCP server
+if [ "$mcp" = yes ]; then
+  if have claude; then
+    if claude mcp get agents >/dev/null 2>&1; then
+      ok "the agents MCP server is registered"
+    else
+      claude mcp add --scope user agents -- "$bin/agents-mcp" >/dev/null
+      ok "registered the agents MCP server with Claude Code"
+    fi
+  else
+    note "claude is not installed; skipped the MCP server"
+  fi
+fi
+
+echo
+echo "Done. Try: agents   (table)   agents -i   (inbox)   agents -t   (work tree)"
