@@ -15,8 +15,15 @@
   fd output saved (pending '()))
 
 (defun char-width (char)
-  "Terminal columns CHAR takes; emoji and other wide characters take two."
-  (if (>= (char-code char) #x2600) 2 1))
+  "Terminal columns CHAR takes; emoji and other wide characters take two.
+Approximate: symbol and dingbat blocks count as wide for their emoji, CJK
+and fullwidth forms are wide, and so is everything from U+1F000 on."
+  (let ((code (char-code char)))
+    (if (or (<= #x1100 code #x115F) (<= #x2600 code #x27BF) (<= #x2B00 code #x2BFF)
+            (<= #x2E80 code #xA4CF) (<= #xAC00 code #xD7A3) (<= #xF900 code #xFAFF)
+            (<= #xFE30 code #xFE4F) (<= #xFF00 code #xFF60) (<= #xFFE0 code #xFFE6)
+            (>= code #x1F000))
+        2 1)))
 
 (defun display-width (string)
   "Terminal columns STRING takes."

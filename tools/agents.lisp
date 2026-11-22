@@ -1,0 +1,778 @@
+(in-package #:tool-server-user)
+
+;;; agents: what every Claude Code session on this machine is doing.
+;;;
+;;; One registry, keyed by session id, fed from three places:
+;;;  - a scanner thread that reads Claude Code's own files every few seconds:
+;;;    ~/.claude/sessions/<pid>.json (live sessions, busy or idle) and the
+;;;    tail of each session's transcript (title, prompts, tool calls, branch);
+;;;  - hooks, which run `agent-hook' with the event's JSON on stdin and give
+;;;    exact states, including that an agent waits on a permission prompt;
+;;;  - the agents themselves, through `agent-status' (or the MCP server),
+;;;    saying what kind of work they do, on which issue or PR.
+;;; Readers take snapshots and watch *AGENTS-GENERATION* to redraw only on change.
+
+(defparameter *claude-dir* (merge-pathnames ".claude/" (user-homedir-pathname)))
+(defparameter *scan-interval* 2 "Seconds between scans of Claude Code's files.")
+(defparameter *gone-linger* 600 "Seconds a finished session stays listed.")
+(defparameter *event-limit* 50 "Events kept per agent.")
+(defparameter *transcript-tail* 262144 "Bytes of an unseen transcript read from its end.")
+(defparameter *transcript-head* 65536 "Bytes read from a transcript's start for its first prompt.")
+
+(defparameter *states* '(:needs-you :working :done :waiting :idle :gone)
+  "Agent states, most urgent first.")
+
+(defstruct (agent (:conc-name ag-))
+  session-id name pid started kind
+  zellij-session zellij-pane
+  cwd repo forge branch
+  ;; What the agent reported, or what was worked out: see RESOLVE-WORK.
+  issue issue-source pr work-kind summary waiting-on reported-at
+  (state :idle) (state-since 0)
+  pending                 ; what it waits on you for: a permission or a question
+  last-message            ; its last words at the end of a turn
+  title first-prompt last-prompt
+  (events '())            ; newest first: (TIME KIND TEXT)
+  dismissed               ; STATE-SINCE of the state the user dismissed
+  hook-at                 ; when a hook last spoke for it
+  registry-status registry-at
+  transcript transcript-offset)
+
+(defvar *agents* (make-hash-table :test 'equal :synchronized t) "Session id -> AGENT.")
+(defvar *agents-lock* (sb-thread:make-mutex :name "agents"))
+(defstruct (counter (:constructor make-counter ())) (value 0 :type sb-ext:word))
+(defvar *agents-generation* (make-counter) "Bumped on every change to the registry.")
+
+(defun agents-generation ()
+  (counter-value *agents-generation*))
+
+(defun bump-generation ()
+  (sb-ext:atomic-incf (counter-value *agents-generation*)))
+
+(defmacro with-agents-lock (() &body body)
+  `(sb-thread:with-recursive-lock (*agents-lock*)
+     (multiple-value-prog1 (progn ,@body)
+       (bump-generation))))
+
+(defun agent-snapshots ()
+  "Copies of every agent, safe to read while the registry changes."
+  (sb-thread:with-recursive-lock (*agents-lock*)
+    (loop for agent being the hash-values of *agents* collect (copy-agent agent))))
+
+(defun find-agent (session-id)
+  (gethash session-id *agents*))
+
+(defun ensure-agent (session-id)
+  "The agent for SESSION-ID, made if new. Call with the lock held."
+  (or (gethash session-id *agents*)
+      (setf (gethash session-id *agents*)
+            (make-agent :session-id session-id :state-since (unix-now)))))
+
+(defun set-state (agent state &optional (now (unix-now)))
+  (unless (eq (ag-state agent) state)
+    (setf (ag-state agent) state
+          (ag-state-since agent) now))
+  (unless (eq state :needs-you)
+    (setf (ag-pending agent) nil)))
+
+(defun add-event (agent kind text &optional (now (unix-now)))
+  (push (list now kind text) (ag-events agent))
+  (let ((tail (nthcdr (1- *event-limit*) (ag-events agent))))
+    (when tail (setf (cdr tail) nil))))
+
+;;; Small helpers
+
+(defun short-age (seconds)
+  (cond ((null seconds) "")
+        ((< seconds 5) "now")
+        ((< seconds 60) (format nil "~Ds" seconds))
+        (t (human-age seconds))))
+
+(defun one-line (text &optional (max 200))
+  "TEXT on one line, whitespace runs squeezed, cut to MAX characters."
+  (when text
+    (let ((squeezed (with-output-to-string (out)
+                      (let ((space nil))
+                        (loop for char across (trim text)
+                              do (if (member char '(#\Space #\Tab #\Newline #\Return))
+                                     (setf space t)
+                                     (progn (when space (write-char #\Space out))
+                                            (setf space nil)
+                                            (write-char char out))))))))
+      (if (> (length squeezed) max)
+          (concatenate 'string (subseq squeezed 0 (1- max)) "…")
+          squeezed))))
+
+(defun pid-alive-p (pid)
+  (and (integerp pid) (plusp pid)
+       (handler-case (progn (sb-posix:kill pid 0) t)
+         (sb-posix:syscall-error (condition)
+           (= (sb-posix:syscall-errno condition) sb-posix:eperm)))))
+
+(defun ms->seconds (ms)
+  (and (integerp ms) (floor ms 1000)))
+
+(defun parse-int (string)
+  (and (stringp string) (parse-integer string :junk-allowed t)))
+
+;;; Git, read from files: the scanner looks at every agent every few seconds.
+
+(defun find-toplevel (directory)
+  "The worktree directory containing native DIRECTORY, or NIL."
+  (loop for dir = (string-right-trim "/" directory)
+          then (let ((slash (position #\/ dir :from-end t)))
+                 (and slash (plusp slash) (subseq dir 0 slash)))
+        while dir
+        when (file-stamp (join dir ".git")) return dir))
+
+(defun head-branch (toplevel)
+  "Branch checked out in the worktree at TOPLEVEL, or NIL when detached."
+  (let* ((gitdir (git-dir toplevel))
+         (head (and gitdir (read-trimmed (join gitdir "HEAD")))))
+    (if (and head (uiop:string-prefix-p "ref: refs/heads/" head))
+        (subseq head (length "ref: refs/heads/"))
+        (car (and gitdir (detached-state toplevel))))))
+
+(defun parse-git-config (text)
+  "Hash of \"section.subsection.key\" -> value for the simple git config TEXT.
+Section and key names are downcased; subsections keep their case."
+  (let ((table (make-hash-table :test 'equal))
+        (section nil))
+    (dolist (line (lines text) table)
+      (let ((line (trim line)))
+        (cond ((or (zerop (length line)) (member (char line 0) '(#\# #\;))))
+              ((char= (char line 0) #\[)
+               (let* ((end (or (position #\] line) (length line)))
+                      (inner (subseq line 1 end))
+                      (quote (position #\" inner)))
+                 (setf section
+                       (if quote
+                           (format nil "~A.~A" (string-downcase (trim (subseq inner 0 quote)))
+                                   (remove #\" (subseq inner (1+ quote))))
+                           (string-downcase (trim inner))))))
+              (section
+               (let ((equals (position #\= line)))
+                 (setf (gethash (format nil "~A.~A" section
+                                        (string-downcase (trim (subseq line 0 (or equals (length line))))))
+                                table)
+                       (if equals (string-trim " \"" (subseq line (1+ equals))) "true")))))))))
+
+(defcache *git-configs* "Common git dir -> parsed config, stamped with the config file.")
+
+(defun repo-config (toplevel)
+  "Parsed git config of the repository of the worktree at TOPLEVEL."
+  (let* ((gitdir (git-dir toplevel))
+         (path (and gitdir (join (common-dir gitdir) "config"))))
+    (when path
+      (cached (*git-configs* path :stamp (file-stamp path))
+        (parse-git-config (or (read-trimmed path) ""))))))
+
+(defun locate (agent)
+  "Fill AGENT's repo, branch and forge from its cwd."
+  (let ((toplevel (and (ag-cwd agent) (find-toplevel (ag-cwd agent)))))
+    (setf (ag-repo agent) toplevel)
+    (when toplevel
+      (setf (ag-branch agent) (or (head-branch toplevel) (ag-branch agent)))
+      (let* ((config (repo-config toplevel))
+             (url (and config (gethash (format nil "remote.~A.url" *remote*) config))))
+        (setf (ag-forge agent) (and url (parse-forge url)))))))
+
+(defun branch-issue (agent)
+  "The issue recorded for AGENT's branch with `agent-status --issue', or NIL."
+  (let ((config (and (ag-repo agent) (ag-branch agent) (repo-config (ag-repo agent)))))
+    (and config (parse-int (gethash (format nil "branch.~A.issue" (ag-branch agent)) config)))))
+
+;;; Issue and PR references in free text, such as an agent's first prompt
+
+(defun mentioned-reference (text)
+  "The first issue or PR TEXT names, as (KIND NUMBER), KIND :ISSUE or :PR, or NIL.
+Recognizes GitHub URLs (…/issues/N, …/pull/N) and #N."
+  (when text
+    (let ((best nil))
+      (flet ((consider (position kind number)
+               (when (and number (or (null best) (< position (first best))))
+                 (setf best (list position kind number)))))
+        (loop for (marker kind) in '(("/issues/" :issue) ("/pull/" :pr))
+              for at = (search marker text)
+              when at
+                do (consider at kind (parse-integer text :start (+ at (length marker)) :junk-allowed t)))
+        (loop for at = (position #\# text) then (position #\# text :start (1+ at))
+              while at
+              when (and (or (zerop at) (not (alphanumericp (char text (1- at)))))
+                        (< (1+ at) (length text))
+                        (digit-char-p (char text (1+ at))))
+                do (consider at :issue (parse-integer text :start (1+ at) :junk-allowed t))
+                   (return)))
+      (and best (rest best)))))
+
+;;; Claude Code's session registry: ~/.claude/sessions/<pid>.json
+
+(defcache *session-files* "Session file path -> its parsed JSON, stamped with the file.")
+
+(defun read-session-files ()
+  "Parsed JSON of every session file."
+  (loop for path in (directory (merge-pathnames "sessions/*.json" *claude-dir*))
+        for native = (uiop:native-namestring path)
+        for json = (cached (*session-files* native :stamp (file-stamp native))
+                     (ignore-errors (parse-json (or (read-trimmed native) ""))))
+        when (and json (jget json "sessionId")) collect json))
+
+(defun registry-state (status previous)
+  "The state the session registry's STATUS implies, PREVIOUS being the agent's."
+  (cond ((member status '("busy" "shell") :test #'equal) :working)
+        ((equal status "idle")
+         ;; Without hooks, a turn that just ended is the best sign of "done".
+         (if (member previous '(:working :done)) :done (if (eq previous :waiting) :waiting :idle)))
+        (t previous)))
+
+(defun apply-session-file (json now)
+  "Bring the agent of the session file JSON up to date. Call with the lock held."
+  (let* ((id (jget json "sessionId"))
+         (pid (jget json "pid"))
+         (agent (ensure-agent id))
+         (status (jget json "status"))
+         (status-at (ms->seconds (or (jget json "statusUpdatedAt") (jget json "updatedAt")))))
+    ;; /clear starts a new session in the same process: drop the old one.
+    (dolist (other (loop for other being the hash-values of *agents*
+                         when (and (not (eq other agent)) (eql (ag-pid other) pid))
+                           collect other))
+      (remhash (ag-session-id other) *agents*))
+    (setf (ag-pid agent) pid
+          (ag-name agent) (or (jget json "name") (ag-name agent))
+          (ag-kind agent) (jget json "kind")
+          (ag-started agent) (or (ms->seconds (jget json "startedAt")) (ag-started agent)))
+    (let ((cwd (jget json "cwd")))
+      (when (and cwd (not (equal cwd (ag-cwd agent))))
+        (setf (ag-cwd agent) cwd)))
+    (unless (and (equal status (ag-registry-status agent)) (eql status-at (ag-registry-at agent)))
+      (setf (ag-registry-status agent) status
+            (ag-registry-at agent) status-at)
+      ;; Hooks know better; the registry speaks only when it is newer.
+      (when (or (null (ag-hook-at agent)) (and status-at (> status-at (ag-hook-at agent))))
+        (unless (eq (ag-state agent) :needs-you)
+          (set-state agent (registry-state status (ag-state agent)) (or status-at now)))))
+    agent))
+
+;;; Transcripts: ~/.claude/projects/<cwd>/<session id>.jsonl
+
+(defun find-transcript (session-id)
+  (let ((path (first (directory (merge-pathnames (format nil "projects/*/~A.jsonl" session-id)
+                                                 *claude-dir*)))))
+    (and path (uiop:native-namestring path))))
+
+(defun read-octets (path start end)
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (file-position in start)
+    (let* ((buffer (make-array (- end start) :element-type '(unsigned-byte 8)))
+           (count (read-sequence buffer in)))
+      (subseq buffer 0 count))))
+
+(defun file-size (path)
+  (handler-case (sb-posix:stat-size (sb-posix:stat path))
+    (sb-posix:syscall-error () nil)))
+
+(defun complete-lines (octets skip-first)
+  "The parsed JSON lines in OCTETS and how many octets they span; a trailing
+partial line is left for next time. SKIP-FIRST drops a line cut at the start."
+  (let* ((last-newline (position 10 octets :from-end t))
+         (end (if last-newline (1+ last-newline) 0))
+         (text (sb-ext:octets-to-string (coerce (subseq octets 0 end) '(simple-array (unsigned-byte 8) (*)))
+                                        :external-format '(:utf-8 :replacement #\?)))
+         (lines (lines text)))
+    (values (loop for line in (if skip-first (rest lines) lines)
+                  for json = (ignore-errors (parse-json line))
+                  when (hash-table-p json) collect json)
+            end)))
+
+(defun message-text (content)
+  "The text of a message's CONTENT, a string or a list of blocks."
+  (cond ((stringp content) content)
+        ((listp content)
+         (let ((texts (loop for block in content
+                            when (equal (jget block "type") "text") collect (jget block "text"))))
+           (and texts (format nil "~{~A~^~%~}" texts))))))
+
+(defun user-prompt (entry)
+  "The prompt a user typed, from a transcript ENTRY, or NIL."
+  (when (and (equal (jget entry "type") "user")
+             (not (jget entry "isMeta"))
+             (not (jget entry "toolUseResult")))
+    (let ((text (message-text (jget entry "message" "content"))))
+      (when (and text (plusp (length (trim text)))
+                 (not (uiop:string-prefix-p "<" (trim text))))
+        text))))
+
+(defun tool-summary (name input)
+  "A short description of a call to tool NAME with INPUT."
+  (let ((detail (or (jget input "command") (jget input "file_path") (jget input "pattern")
+                    (jget input "url") (jget input "query") (jget input "description")
+                    (jget input "prompt"))))
+    (format nil "~A~@[ ~A~]" name (and (stringp detail) (one-line detail 120)))))
+
+(defun apply-transcript-entry (agent entry use-tools)
+  "Learn from one transcript ENTRY. USE-TOOLS records tool calls as events,
+which hooks do instead when they run."
+  (let ((type (jget entry "type"))
+        (time (let ((stamp (jget entry "timestamp")))
+                (or (and (stringp stamp) (iso-8601-seconds stamp)) (unix-now)))))
+    (let ((branch (jget entry "gitBranch")))
+      (when (and (stringp branch) (plusp (length branch)) (not (equal branch "HEAD")))
+        (setf (ag-branch agent) branch)))
+    (cond ((equal type "ai-title") (setf (ag-title agent) (jget entry "aiTitle")))
+          ((equal type "last-prompt") (setf (ag-last-prompt agent) (jget entry "lastPrompt")))
+          ((equal type "user")
+           (let ((prompt (user-prompt entry)))
+             (when prompt
+               (setf (ag-last-prompt agent) prompt)
+               (when use-tools (add-event agent :prompt (one-line prompt) time)))))
+          ((equal type "assistant")
+           (dolist (block (let ((content (jget entry "message" "content")))
+                            (if (listp content) content '())))
+             (let ((kind (jget block "type")))
+               (cond ((and use-tools (equal kind "tool_use"))
+                      (add-event agent :tool (tool-summary (jget block "name") (jget block "input")) time))
+                     ((equal kind "text")
+                      (let ((text (jget block "text")))
+                        (when (and (stringp text) (plusp (length (trim text))))
+                          (setf (ag-last-message agent) text)))))))))))
+
+(defun iso-8601-seconds (stamp)
+  "Unix time of an ISO 8601 UTC STAMP such as 2026-11-22T19:08:10.596Z, or NIL."
+  (ignore-errors
+   (flet ((num (start end) (parse-integer stamp :start start :end end)))
+     (- (encode-universal-time (num 17 19) (num 14 16) (num 11 13) (num 8 10) (num 5 7) (num 0 4) 0)
+        #.(encode-universal-time 0 0 0 1 1 1970 0)))))
+
+(defun first-prompt-in (path)
+  "The first prompt in the transcript at PATH, from its first bytes."
+  (let* ((size (or (file-size path) 0))
+         (octets (read-octets path 0 (min size *transcript-head*))))
+    (loop for entry in (complete-lines octets nil)
+          for prompt = (user-prompt entry)
+          when prompt return prompt)))
+
+(defun read-transcript (agent)
+  "Read what is new in AGENT's transcript: the entries, and the offset to
+continue from. Called without the lock: only file reads."
+  (let* ((path (or (ag-transcript agent) (find-transcript (ag-session-id agent))))
+         (size (and path (file-size path)))
+         (offset (ag-transcript-offset agent)))
+    (cond ((null size) (values '() offset path nil))
+          ((and offset (= offset size)) (values '() offset path nil))
+          (t
+           (let* ((fresh (or (null offset) (> offset size)))
+                  (start (if fresh (max 0 (- size *transcript-tail*)) offset)))
+             (multiple-value-bind (entries span)
+                 (complete-lines (read-octets path start size) (and fresh (plusp start)))
+               (values entries (+ start span) path
+                       (and fresh (null (ag-first-prompt agent)) (first-prompt-in path)))))))))
+
+(defun scan-transcript (agent)
+  (multiple-value-bind (entries offset path first-prompt) (read-transcript agent)
+    (when (or entries first-prompt (not (equal path (ag-transcript agent))))
+      (with-agents-lock ()
+        (setf (ag-transcript agent) path
+              (ag-transcript-offset agent) offset)
+        (when first-prompt (setf (ag-first-prompt agent) first-prompt))
+        (dolist (entry entries)
+          (apply-transcript-entry agent entry (null (ag-hook-at agent))))))))
+
+;;; The scanner
+
+(defvar *scanner* nil)
+(defvar *scanner-lock* (sb-thread:make-mutex :name "agents scanner"))
+
+(defun scan-once ()
+  (let ((now (unix-now))
+        (live '()))
+    (with-agents-lock ()
+      (dolist (json (read-session-files))
+        (when (pid-alive-p (jget json "pid"))
+          (push (apply-session-file json now) live))))
+    (dolist (agent live)
+      (scan-transcript agent)
+      (let ((before (list (ag-repo agent) (ag-branch agent) (ag-forge agent))))
+        (locate agent)
+        (unless (equal before (list (ag-repo agent) (ag-branch agent) (ag-forge agent)))
+          (bump-generation))))
+    ;; Sessions without a live process have ended, hooks or not.
+    (with-agents-lock ()
+      (dolist (agent (loop for agent being the hash-values of *agents* collect agent))
+        (cond ((member agent live))
+              ((not (eq (ag-state agent) :gone))
+               (unless (pid-alive-p (ag-pid agent))
+                 (set-state agent :gone now)))
+              ((> (- now (ag-state-since agent)) *gone-linger*)
+               (remhash (ag-session-id agent) *agents*)))))
+    (resolve-all-work)))
+
+(defun scan-loop ()
+  (loop
+    (handler-case (scan-once)
+      (error (condition) (log-message "agents scanner: ~A" condition)))
+    (sleep *scan-interval*)))
+
+(defun ensure-scanner ()
+  "Start the scanner thread unless it runs; scan once now if it was not running."
+  (sb-thread:with-mutex (*scanner-lock*)
+    (unless (and *scanner* (sb-thread:thread-alive-p *scanner*))
+      (scan-once)
+      (setf *scanner* (run-in-background "agents scanner" #'scan-loop)))))
+
+;;; Working out issue, PR and kind of work. GitHub-backed steps live in
+;;; agents-github.lisp and fill in through these hooks.
+
+(defvar *work-resolvers* '()
+  "Functions of the list of live agents that may set their issue, PR, work kind
+or waiting state from GitHub data. Called once per scan, in order, without
+the lock, after the local steps. They must not wait on the network.")
+
+(defun resolve-work (agent)
+  "Fill AGENT's issue from what is known locally: a reported issue stays; else
+the branch's recorded issue; else one named in the first prompt."
+  (unless (eq (ag-issue-source agent) :reported)
+    (let ((recorded (branch-issue agent))
+          (mentioned (mentioned-reference (ag-first-prompt agent))))
+      (cond (recorded (setf (ag-issue agent) recorded (ag-issue-source agent) :branch))
+            ((member (ag-issue-source agent) '(:pr :linked)))  ; GitHub knows better
+            ((eq (first mentioned) :issue)
+             (setf (ag-issue agent) (second mentioned) (ag-issue-source agent) :prompt))))))
+
+(defun resolve-all-work ()
+  (let ((agents (sb-thread:with-recursive-lock (*agents-lock*)
+                  (loop for agent being the hash-values of *agents*
+                        unless (eq (ag-state agent) :gone) collect agent))))
+    (flet ((work (agent)
+             (list (ag-issue agent) (ag-pr agent) (ag-work-kind agent) (ag-waiting-on agent)
+                   (ag-state agent))))
+      (let ((before (mapcar #'work agents)))
+        (mapc #'resolve-work agents)
+        (dolist (resolver *work-resolvers*)
+          (handler-case (funcall resolver agents)
+            (error (condition) (log-message "agents: ~A" condition))))
+        (unless (equal before (mapcar #'work agents))
+          (bump-generation))))))
+
+;;; Hooks
+
+(defun hook-environment-pane ()
+  "(SESSION PANE) of the zellij pane the hook's agent runs in, or NIL."
+  (let ((session (client-getenv "ZELLIJ_SESSION_NAME"))
+        (pane (client-getenv "ZELLIJ_PANE_ID")))
+    (and session pane (list session pane))))
+
+(defun pid-of-session (session-id)
+  (loop for json in (read-session-files)
+        when (equal (jget json "sessionId") session-id) return (jget json "pid")))
+
+(defun apply-hook-event (agent payload &optional (now (unix-now)))
+  "Update AGENT from the hook PAYLOAD, a parsed hook input. Pure apart from
+AGENT, so the state machine can be tested on its own."
+  (let ((event (jget payload "hook_event_name")))
+    (setf (ag-hook-at agent) now)
+    (let ((cwd (jget payload "cwd")))
+      (when cwd (setf (ag-cwd agent) cwd)))
+    (let ((transcript (jget payload "transcript_path")))
+      (when transcript (setf (ag-transcript agent) transcript)))
+    (flet ((tool () (tool-summary (jget payload "tool_name") (jget payload "tool_input"))))
+      (cond
+        ((equal event "SessionStart")
+         (set-state agent :idle now)
+         (add-event agent :start (format nil "session ~A" (or (jget payload "source") "start")) now))
+        ((equal event "UserPromptSubmit")
+         (let ((prompt (jget payload "prompt")))
+           (when prompt
+             (setf (ag-last-prompt agent) prompt)
+             (unless (ag-first-prompt agent) (setf (ag-first-prompt agent) prompt))
+             (add-event agent :prompt (one-line prompt) now)))
+         (set-state agent :working now))
+        ((equal event "PreToolUse")
+         (unless (eq (ag-state agent) :needs-you) (set-state agent :working now))
+         (add-event agent :tool (tool) now))
+        ((member event '("PostToolUse" "PostToolUseFailure") :test #'equal)
+         (set-state agent :working now)
+         (when (equal event "PostToolUseFailure")
+           (add-event agent :failed (tool) now)))
+        ((equal event "PermissionRequest")
+         (set-state agent :needs-you now)
+         (setf (ag-pending agent) (format nil "Permission: ~A" (tool)))
+         (add-event agent :permission (tool) now))
+        ((equal event "Notification")
+         (let ((type (jget payload "notification_type"))
+               (message (jget payload "message")))
+           (cond ((member type '("permission_prompt" "agent_needs_input" "elicitation_dialog"
+                                 "elicitation_url_dialog")
+                          :test #'equal)
+                  (set-state agent :needs-you now)
+                  ;; PermissionRequest names the tool; keep that over the generic text.
+                  (unless (ag-pending agent) (setf (ag-pending agent) (one-line message)))
+                  (add-event agent :attention (one-line message) now))
+                 ((equal type "idle_prompt")
+                  (when (member (ag-state agent) '(:working :needs-you))
+                    (set-state agent :idle now))))))
+        ((equal event "Stop")
+         (let ((message (jget payload "last_assistant_message")))
+           (when (and (stringp message) (plusp (length (trim message))))
+             (setf (ag-last-message agent) message)
+             (add-event agent :done (one-line message) now)))
+         (set-state agent (if (eq (ag-work-kind agent) :waiting) :waiting :done) now))
+        ((equal event "StopFailure")
+         (set-state agent :done now)
+         (add-event agent :failed "turn failed" now))
+        ((equal event "SessionEnd")
+         (set-state agent :gone now)
+         (add-event agent :end (format nil "session ended~@[ (~A)~]" (jget payload "reason")) now))))
+    event))
+
+(defparameter *session-context*
+  "You are \"~A\", one of several Claude Code agents running in parallel on this machine.
+A dashboard shows the user what each agent works on. When you start a task, switch
+tasks, or begin waiting on someone, report it with this Bash command:
+
+  agent-status [--issue N] [--pr N] [--kind implement|review|waiting|investigate] [--waiting-on WHO] \"one-line summary\"
+
+For example: agent-status --issue 4182 --kind implement \"Retry failed webhooks with backoff\"
+Use --kind review when reviewing someone else's PR, and --kind waiting with --waiting-on
+when blocked on a person or CI. It prints nothing and is not part of the user's task,
+so don't mention it to the user."
+  "Context given to every new agent; ~A is its name.")
+
+(defun session-start-reply (agent)
+  (to-json (list :object "hookSpecificOutput"
+                 (list :object "hookEventName" "SessionStart"
+                       "additionalContext" (format nil *session-context*
+                                                   (or (ag-name agent) "an agent"))))))
+
+(defcommand agent-hook ()
+  "Record a Claude Code hook event, whose JSON arrives on stdin, in the agents registry.
+Install with the settings `agents --print-hooks' prints."
+  (let* ((payload (handler-case (parse-json (uiop:slurp-stream-string *standard-input*))
+                    (error () (fail "stdin is not a hook's JSON"))))
+         (id (or (jget payload "session_id") (fail "no session_id in the hook input")))
+         (pane (hook-environment-pane))
+         (agent nil))
+    (ensure-scanner)
+    (with-agents-lock ()
+      (setf agent (ensure-agent id))
+      (unless (ag-pid agent)
+        (setf (ag-pid agent) (pid-of-session id)))
+      (when pane
+        (setf (ag-zellij-session agent) (first pane)
+              (ag-zellij-pane agent) (second pane)))
+      (apply-hook-event agent payload))
+    (when (member (jget payload "hook_event_name") '("SessionStart" "UserPromptSubmit") :test #'equal)
+      (with-agents-lock ()
+        (locate agent)
+        (resolve-work agent)))
+    (when (equal (jget payload "hook_event_name") "SessionStart")
+      (unless (ag-name agent)
+        ;; The session file can lag the hook; give it a moment for the name.
+        (loop repeat 10 until (ag-name agent)
+              do (sleep 0.05) (scan-once)))
+      (write-string (session-start-reply agent))
+      (terpri))))
+
+(defparameter *hook-events*
+  '(("SessionStart" nil) ("UserPromptSubmit" t) ("PreToolUse" t) ("PostToolUse" t)
+    ("PostToolUseFailure" t) ("PermissionRequest" t) ("Notification" t) ("Stop" t)
+    ("StopFailure" t) ("SessionEnd" t))
+  "Hook events agent-hook handles, and whether it runs asynchronously for them.
+SessionStart runs synchronously, as its reply gives the agent its instructions.")
+
+(defun hooks-settings ()
+  "The settings.json fragment that installs agent-hook."
+  (let ((command "agent-hook 2>/dev/null || true"))
+    (list :object
+          "hooks" (list* :object
+                         (loop for (event async) in *hook-events*
+                               append (list event
+                                            (list (list :object
+                                                        "hooks" (list (list* :object "type" "command"
+                                                                             "command" command
+                                                                             (when async (list "async" t)))))))))
+          "permissions" (list :object "allow" (list "Bash(agent-status:*)" "mcp__agents__report_status"
+                                                    "mcp__agents__list_agents")))))
+
+;;; Who is calling: the agent whose process is an ancestor of the client
+
+(defun process-parents ()
+  "Hash of pid -> parent pid for every process."
+  (let ((table (make-hash-table)))
+    (dolist (line (lines (or (capture-output '("ps" "-A" "-o" "pid=,ppid=")) "")) table)
+      (let ((numbers (mapcar #'parse-int (remove "" (uiop:split-string (trim line) :separator " ")
+                                                   :test #'string=))))
+        (when (and (first numbers) (second numbers))
+          (setf (gethash (first numbers) table) (second numbers)))))))
+
+(defun ancestor-agent-pid (pid parents agent-pids)
+  "The nearest of PID and its ancestors, through PARENTS, that is in AGENT-PIDS."
+  (loop for current = pid then (gethash current parents)
+        repeat 64
+        while (and current (> current 1))
+        when (member current agent-pids) return current))
+
+(defun calling-agent ()
+  "The agent the current client runs under, or NIL."
+  (ensure-scanner)
+  (let* ((agents (sb-thread:with-recursive-lock (*agents-lock*)
+                   (loop for agent being the hash-values of *agents*
+                         when (ag-pid agent) collect agent)))
+         (pid (and *client-pid*
+                   (ancestor-agent-pid *client-pid* (process-parents) (mapcar #'ag-pid agents)))))
+    (and pid (find pid agents :key #'ag-pid))))
+
+;;; Self-reports
+
+(defparameter *work-kinds* '(("implement" . :implement) ("review" . :review)
+                             ("waiting" . :waiting) ("investigate" . :investigate)))
+
+(defun report-status (agent &key issue pr kind summary waiting-on clear)
+  "Record what AGENT says it works on. ISSUE and PR are numbers, KIND one of
+the *WORK-KINDS* keywords. The issue is also written to the branch's git
+config, so a later agent on the branch inherits it."
+  (with-agents-lock ()
+    (when clear
+      (setf (ag-issue agent) nil (ag-issue-source agent) nil (ag-pr agent) nil
+            (ag-work-kind agent) nil (ag-summary agent) nil (ag-waiting-on agent) nil))
+    (when issue (setf (ag-issue agent) issue (ag-issue-source agent) :reported))
+    (when pr (setf (ag-pr agent) pr))
+    (when kind
+      (setf (ag-work-kind agent) kind)
+      (unless (eq kind :waiting) (setf (ag-waiting-on agent) nil)))
+    (when waiting-on (setf (ag-waiting-on agent) waiting-on))
+    (when summary (setf (ag-summary agent) summary))
+    (setf (ag-reported-at agent) (unix-now))
+    (when (and (eq kind :waiting) (member (ag-state agent) '(:idle :done)))
+      (set-state agent :waiting))
+    (add-event agent :report (format nil "~@[~(~A~) ~]~@[#~D ~]~@[PR #~D ~]~@[~A~]"
+                                     kind issue pr summary)))
+  (when (and issue (ag-repo agent) (ag-branch agent))
+    (multiple-value-bind (out ok err)
+        (capture-output (list "git" "config" (format nil "branch.~A.issue" (ag-branch agent))
+                              (princ-to-string issue))
+                        :directory (ag-repo agent))
+      (declare (ignore out))
+      (unless ok (log-message "agent-status: git config: ~A" (trim err)))))
+  agent)
+
+(defparameter *agent-status-usage*
+  "usage: agent-status [--issue N] [--pr N] [--kind implement|review|waiting|investigate] [--waiting-on WHO] [--clear] [SUMMARY...]")
+
+(defcommand agent-status (&rest args)
+  "Tell the agents dashboard what the calling Claude Code agent is working on.
+usage: agent-status [--issue N] [--pr N] [--kind implement|review|waiting|investigate]
+                    [--waiting-on WHO] [--clear] [SUMMARY...]
+
+Run from within an agent (its Bash tool). --issue is remembered for the
+branch (git config branch.<name>.issue). --clear forgets earlier reports."
+  (let ((issue nil) (pr nil) (kind nil) (waiting-on nil) (clear nil) (words '()))
+    (flet ((usage (control &rest more)
+             (error 'command-failed :code 2
+                                    :message (format nil "~?~%~A" control more *agent-status-usage*)))
+           (number-arg (option value)
+             (or (parse-int (and value (string-left-trim "#" value)))
+                 (error 'command-failed :code 2
+                                        :message (format nil "~A needs a number" option)))))
+      (loop while args
+            do (let ((arg (pop args)))
+                 (cond ((string= arg "--issue") (setf issue (number-arg arg (pop args))))
+                       ((string= arg "--pr") (setf pr (number-arg arg (pop args))))
+                       ((string= arg "--kind")
+                        (let ((value (pop args)))
+                          (setf kind (or (cdr (assoc value *work-kinds* :test #'equal))
+                                         (usage "unknown kind: ~A" value)))))
+                       ((string= arg "--waiting-on")
+                        (setf waiting-on (or (pop args) (usage "--waiting-on needs a value"))
+                              kind (or kind :waiting)))
+                       ((string= arg "--clear") (setf clear t))
+                       ((uiop:string-prefix-p "--" arg) (usage "unknown option ~A" arg))
+                       (t (push arg words)))))
+      (let ((agent (or (calling-agent)
+                       (fail "not running under a Claude Code agent this server knows"))))
+        (report-status agent :issue issue :pr pr :kind kind :waiting-on waiting-on :clear clear
+                             :summary (and words (format nil "~{~A~^ ~}" (nreverse words))))))))
+
+;;; Reading the registry
+
+(defun state-rank (state)
+  (or (position state *states*) (length *states*)))
+
+(defun agent-sort-key (agent)
+  "Urgent states first, then the most recent change."
+  (list (state-rank (ag-state agent)) (- (ag-state-since agent))))
+
+(defun sorted-agents (&optional (agents (agent-snapshots)))
+  (sort (copy-list agents)
+        (lambda (a b)
+          (let ((ka (agent-sort-key a)) (kb (agent-sort-key b)))
+            (or (< (first ka) (first kb))
+                (and (= (first ka) (first kb)) (< (second ka) (second kb))))))))
+
+(defun state-symbol (state)
+  (case state
+    (:needs-you "●") (:working "◐") (:done "◆") (:waiting "◌") (:idle "○") (t "×")))
+
+(defun repo-name (agent)
+  (cond ((ag-forge agent) (third (ag-forge agent)))
+        ((ag-repo agent) (subseq (ag-repo agent) (1+ (or (position #\/ (ag-repo agent) :from-end t) -1))))
+        ((ag-cwd agent) (abbreviate-home (ag-cwd agent)))
+        (t "")))
+
+(defun agent-where (agent)
+  (format nil "~A~@[ ~A~]" (repo-name agent) (ag-branch agent)))
+
+(defun agent-work (agent)
+  (string-right-trim " "
+   (format nil "~@[~A ~]~@[#~D ~]~@[PR #~D~]"
+           (and (member (ag-work-kind agent) '(:review :investigate)) (string-downcase (ag-work-kind agent)))
+           (ag-issue agent) (ag-pr agent))))
+
+(defun agent-doing (agent)
+  "One line on what AGENT does or waits for."
+  (one-line
+   (or (ag-pending agent)
+       (and (eq (ag-state agent) :waiting) (ag-waiting-on agent)
+            (format nil "Waiting for ~A~@[: ~A~]" (ag-waiting-on agent) (ag-summary agent)))
+       (ag-summary agent)
+       (ag-title agent)
+       (ag-last-prompt agent)
+       "")
+   100))
+
+(defun print-agents ()
+  (let ((now (unix-now))
+        (agents (sorted-agents)))
+    (if (null agents)
+        (format t "No Claude Code sessions are running.~%")
+        (print-table '("" "Agent" "Where" "Work" "Doing" "Age")
+                     (loop for agent in agents
+                           collect (list (state-symbol (ag-state agent))
+                                         (or (ag-name agent) (subseq (ag-session-id agent) 0 8))
+                                         (agent-where agent)
+                                         (agent-work agent)
+                                         (agent-doing agent)
+                                         (short-age (- now (ag-state-since agent)))))))))
+
+(declaim (ftype function agents-ui))
+
+(defparameter *agents-usage* "usage: agents [-i|--inbox] [-t|--tree] [--print-hooks]")
+
+(defcommand agents (&rest args)
+  "Show what every Claude Code agent on this machine is doing.
+usage: agents [-i|--inbox] [-t|--tree] [--print-hooks]
+
+Without options, print a table. --inbox browses agents by what needs you,
+--tree browses your GitHub issues and PRs with the agents working on them;
+press ? there for keys. --print-hooks prints the settings.json fragment
+that feeds the registry from Claude Code hooks."
+  (let ((mode :table))
+    (dolist (arg args)
+      (cond ((member arg '("-i" "--inbox") :test #'string=) (setf mode :inbox))
+            ((member arg '("-t" "--tree") :test #'string=) (setf mode :tree))
+            ((string= arg "--print-hooks") (setf mode :hooks))
+            (t (error 'command-failed :code 2
+                                      :message (format nil "unknown argument ~A~%~A" arg *agents-usage*)))))
+    (case mode
+      (:hooks (write-string (to-json (hooks-settings))) (terpri))
+      (:table (ensure-scanner) (print-agents))
+      (t (ensure-scanner) (agents-ui mode)))))

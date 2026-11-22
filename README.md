@@ -62,8 +62,8 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   caller's cwd and environment, with
   `scripts-should-be-executable,no-mixed-line-ending,no-trailing-whitespace`
   added to `$SKIP` for pre-commit. It refuses to run with staged changes.
-  stdin is not forwarded, so git cannot prompt: the push needs an ssh agent
-  or a credential helper. It is a port of the bash script `trigger-ci`.
+  git gets no stdin, so it cannot prompt: the push needs an ssh agent or a
+  credential helper. It is a port of the bash script `trigger-ci`.
 - `grit [PATH]` is a keyboard-driven, Magit-style Git client, a port of
   [grit](https://github.com/crogre/grit) to this image. It shows untracked,
   unstaged, staged and unmerged files with foldable diffs, and stages,
@@ -82,7 +82,70 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   `~/.config/grit/config.toml` or `.grit/config.toml` (`[ai] command =
   "claude -p"`, optional `verify_command`), with the prompt in `resolve.md`
   next to it.
+- `agents [-i|--inbox] [-t|--tree] [--print-hooks]` shows what every Claude
+  Code agent on this machine is doing. It's described under
+  [Agents board](#agents-board) below.
 - `list-dir [DIRECTORY...]` and `show-args [ARGS...]` are small examples.
+
+## Agents board
+
+`agents` tracks every Claude Code session on this machine: its state, its
+repository and branch, the issue or PR it works on, and what it's doing. A
+scanner thread in the image fills the registry from three sources:
+
+- **Claude Code's own files.** `~/.claude/sessions/<pid>.json` lists the live
+  sessions as busy or idle. The tail of each session's transcript gives its
+  title, prompts, tool calls and branch. This needs no setup.
+- **Hooks.** These give exact states, including when an agent waits on a
+  permission prompt or a question, and the agent's zellij pane. `agents
+  --print-hooks` prints the settings.json fragment to merge into
+  `~/.claude/settings.json`. It runs `agent-hook` on each event,
+  asynchronously except for SessionStart. That reply tells each new agent its
+  name and how to report its work. The fragment also allows `agent-status` and
+  the MCP tools, so they don't prompt.
+- **The agents themselves.** An agent runs `agent-status [--issue N] [--pr N]
+  [--kind implement|review|waiting|investigate] [--waiting-on WHO]
+  [SUMMARY...]` to say what it works on. It can also use the `report_status`
+  and `list_agents` tools of the `agents-mcp` MCP server (`claude mcp add
+  --scope user agents -- ~/.local/bin/agents-mcp`). The caller is found by
+  walking up the process tree from the client to an agent's process.
+
+Issues and PRs need no branch naming. The PR is the one GitHub has for the
+branch, from the same batched lookup as git-worktree-status. The issue is
+taken from the first of these that answers:
+
+1. what the agent reported, which is saved as `git config
+   branch.<name>.issue`, so later agents on the branch inherit it;
+2. the PR's closing issues ("Fixes #N");
+3. GitHub's linked branches on your assigned issues, which is how `gh issue
+   develop N` makes branches;
+4. an issue URL or `#N` in the agent's first prompt.
+
+An agent on someone else's PR counts as a review. An idle agent whose own PR
+waits for reviewers is shown waiting for them. GitHub is only asked about hosts
+`gh` is logged in to, always in the background.
+
+`agents` prints a table. `agents -i` is an inbox that lists agents by what
+needs you: needs you, working, done, waiting, with idle and ended agents
+behind tab. Beside the list are the selected agent's issue and PR (checks and
+reviews), what it asks for, and its recent events. Press `p` to see its live
+screen instead. These keys act on the selected agent through zellij:
+
+- enter jumps to its pane, across sessions;
+- `r` types a reply into the pane;
+- `a`/`n` answer a permission prompt with Enter or Esc;
+- `x` dismisses the agent until it changes.
+
+`agents -t` is a tree of your GitHub work: issues assigned to you, your PRs
+and review requests, grouped by repository. Each row shows the agents on it,
+and work without an agent is flagged. `s` starts a new agent on an item in its
+local worktree, in a new zellij pane. `t` switches between the two views, and
+`?` lists every key. Repositories without agents can be added to
+`~/.config/tool-server/agents.sexp` as `(:repos ("~/work/api"))`, so their
+worktrees are found too.
+
+Agents started before the hooks were installed are matched to their zellij
+pane by the title Claude Code gives it.
 
 ## Writing a tool
 
@@ -113,7 +176,12 @@ Put it in `tools/` (and add new files to `tool-server.asd`):
 - Commands run in their own thread with `*default-pathname-defaults*` set to
   the client's cwd. Keep shared state thread-safe (caches already are).
 - `*client-environment*` holds the caller's environment as `NAME=value`
-  strings, and `(client-getenv "NAME")` reads one.
+  strings, and `(client-getenv "NAME")` reads one. `*client-pid*` is the
+  client's process id.
+- `*standard-input*` is the client's stdin. Nothing is sent until the command
+  first reads it, so a command that never reads it does not wait on an open
+  pipe. `write-json` and `to-json` write JSON for replies to hooks and other
+  programs.
 - Helpers: `(capture-output '("git" "status") :directory dir)` returns
   stdout, success and stderr. It uses posix_spawn, which takes about 2 ms,
   where SBCL's default fork takes 20–70 ms. The subprocess gets the server's
@@ -146,19 +214,22 @@ also redefine functions directly. Other built-ins are `eval`, `cache-stats`,
 ## Protocol
 
 There is one request per connection. The client sends NUL-terminated UTF-8
-fields: `"3"` (version), cwd, tty, argc, then argv (argv[0] is the command
-name), then envc and the environment as `NAME=value` entries. The tty field
+fields: `"4"` (version), cwd, tty, the client's pid, argc, then argv
+(argv[0] is the command name), then envc and the environment as
+`NAME=value` entries. The tty field
 is the path of the client's terminal, or empty. Interactive commands open
 that path themselves, since the server runs as the same user. If the server
 leaves the terminal changed, the client restores it on exit and on SIGINT,
 SIGTERM or SIGHUP.
 The server replies with frames, each a tag byte, a 4-byte big-endian length
 and the payload: `O` for stdout, `E` for stderr, and finally `X` with the
-decimal exit status.
+decimal exit status. When the command first reads its standard input, the
+server sends an empty `I` frame. The client then forwards its stdin in `D`
+frames of the same shape, and ends with an empty `D` at end of file.
 
 ## Not yet supported
 
-- stdin is not forwarded, so commands see an empty stream. Interactive
-  commands read the terminal directly instead.
+- A command that reads stdin and then uses `with-terminal` no longer notices
+  the client leaving, since the socket then carries stdin.
 - Interrupting the client does not interrupt the command. The command runs
   until it next writes output.
