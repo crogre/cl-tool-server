@@ -4,13 +4,16 @@
  *   toolc COMMAND [ARGS...]
  *   COMMAND [ARGS...]          (through a symlink named COMMAND -> toolc)
  *
- * Sends cwd, argv and the environment over the server's unix socket, copies
- * the stdout/stderr frames it gets back to fd 1/2 and exits with the command's
- * status. See src/server.lisp for the protocol.
+ * Sends cwd, its pid, argv and the environment over the server's unix socket,
+ * copies the stdout/stderr frames it gets back to fd 1/2 and exits with the
+ * command's status. If the command reads its standard input, the server asks
+ * for it and the client forwards fd 0 until end of file. See src/server.lisp
+ * for the protocol.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,7 +27,12 @@
 extern char **environ;
 
 #define CLIENT_NAME "toolc"
+#define PROTOCOL_VERSION "4"
 #define EXIT_CLIENT_ERROR 255
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 /* macOS: SO_NOSIGPIPE on the socket instead */
+#endif
 
 /* The controlling terminal, which interactive commands draw on directly.
  * Kept open so its settings can be put back if the server leaves it raw. */
@@ -121,6 +129,40 @@ static int read_full(int fd, void *data, size_t n) {
   return 1;
 }
 
+/* Send one frame of the client's own: tag, 4-byte big-endian length, payload.
+ * Returns 0 if the server has gone away. */
+static int send_frame(int fd, char tag, const char *data, size_t n) {
+  unsigned char header[5] = {(unsigned char)tag, (unsigned char)(n >> 24), (unsigned char)(n >> 16),
+                             (unsigned char)(n >> 8), (unsigned char)n};
+  const char *parts[2] = {(const char *)header, data};
+  size_t sizes[2] = {sizeof header, n};
+  for (int i = 0; i < 2; i++) {
+    const char *p = parts[i];
+    size_t left = sizes[i];
+    while (left > 0) {
+      ssize_t w = send(fd, p, left, MSG_NOSIGNAL);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        return 0;
+      }
+      p += w;
+      left -= (size_t)w;
+    }
+  }
+  return 1;
+}
+
+/* Forward what fd 0 has now as a D frame; an empty D frame marks end of file.
+ * Returns whether stdin is still open. */
+static int forward_stdin(int fd) {
+  static char in[65536];
+  ssize_t r = read(STDIN_FILENO, in, sizeof in);
+  if (r < 0 && (errno == EINTR || errno == EAGAIN)) return 1;
+  if (r > 0) return send_frame(fd, 'D', in, (size_t)r);
+  send_frame(fd, 'D', NULL, 0);
+  return 0;
+}
+
 static char *append_field(char *p, const char *s) {
   size_t n = strlen(s) + 1;
   memcpy(p, s, n);
@@ -128,6 +170,17 @@ static char *append_field(char *p, const char *s) {
 }
 
 int main(int argc, char **argv) {
+  /* A closed stdin, stdout or stderr would be reused by the socket, and the
+   * client would then forward the socket to itself as stdin. */
+  for (int fd = 0; fd <= 2; fd++)
+    if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
+      int null = open("/dev/null", fd == 0 ? O_RDONLY : O_WRONLY);
+      if (null >= 0 && null != fd) {
+        dup2(null, fd);
+        close(null);
+      }
+    }
+
   const char *self = strrchr(argv[0], '/');
   self = self ? self + 1 : argv[0];
 
@@ -148,6 +201,8 @@ int main(int argc, char **argv) {
   if (!getcwd(cwd, sizeof cwd)) die("getcwd");
   char count[16];
   snprintf(count, sizeof count, "%d", nargs + 1);
+  char pid[16];
+  snprintf(pid, sizeof pid, "%ld", (long)getpid());
   int nenv = 0;
   while (environ[nenv]) nenv++;
   char envc[16];
@@ -155,16 +210,17 @@ int main(int argc, char **argv) {
   char tty[PATH_MAX];
   snprintf(tty, sizeof tty, "%s", open_terminal());
 
-  size_t size = strlen("3") + 1 + strlen(cwd) + 1 + strlen(tty) + 1 + strlen(count) + 1 +
-                strlen(command) + 1 + strlen(envc) + 1;
+  size_t size = strlen(PROTOCOL_VERSION) + 1 + strlen(cwd) + 1 + strlen(tty) + 1 +
+                strlen(pid) + 1 + strlen(count) + 1 + strlen(command) + 1 + strlen(envc) + 1;
   for (int i = 0; i < nargs; i++) size += strlen(args[i]) + 1;
   for (int i = 0; i < nenv; i++) size += strlen(environ[i]) + 1;
   char *request = malloc(size);
   if (!request) die("malloc");
   char *p = request;
-  p = append_field(p, "3");
+  p = append_field(p, PROTOCOL_VERSION);
   p = append_field(p, cwd);
   p = append_field(p, tty);
+  p = append_field(p, pid);
   p = append_field(p, count);
   p = append_field(p, command);
   for (int i = 0; i < nargs; i++) p = append_field(p, args[i]);
@@ -182,6 +238,10 @@ int main(int argc, char **argv) {
 
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) die("socket");
+#ifdef SO_NOSIGPIPE
+  int on = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
   if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
     fprintf(stderr, CLIENT_NAME ": cannot connect to %s: %s (is bin/tool-server running?)\n",
             path, strerror(errno));
@@ -191,7 +251,17 @@ int main(int argc, char **argv) {
   free(request);
 
   static char buf[65536];
+  int forwarding = 0; /* the server asked for stdin and it has not ended */
   for (;;) {
+    if (forwarding) {
+      struct pollfd fds[2] = {{.fd = fd, .events = POLLIN}, {.fd = STDIN_FILENO, .events = POLLIN}};
+      if (poll(fds, 2, -1) < 0) {
+        if (errno == EINTR) continue;
+        die("poll");
+      }
+      if (fds[1].revents) forwarding = forward_stdin(fd);
+      if (!fds[0].revents) continue;
+    }
     unsigned char header[5];
     if (!read_full(fd, header, sizeof header))
       protocol_error("server closed the connection before the command finished");
@@ -217,6 +287,10 @@ int main(int argc, char **argv) {
       }
       break;
     }
+    case 'I': /* the command reads its standard input */
+      if (len != 0) protocol_error("bad stdin request frame");
+      forwarding = 1;
+      break;
     default:
       protocol_error("unknown frame type");
     }

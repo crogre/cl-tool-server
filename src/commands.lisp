@@ -63,6 +63,9 @@ strings, so LAMBDA-LIST may only use required, &optional and &rest parameters."
   "The calling client's environment as NAME=value strings, the format
 SB-EXT:POSIX-ENVIRON uses.")
 
+(defvar *client-pid* nil
+  "Process id of the calling toolc client, or NIL.")
+
 (defun client-getenv (name)
   "Value of NAME in the client's environment, or NIL."
   (let ((prefix (concatenate 'string name "=")))

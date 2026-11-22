@@ -112,3 +112,50 @@ Returns NIL where the path does not exist."
                       (format out "\\u~4,'0X" (char-code char))
                       (write-char char out)))))
     (write-char #\" out)))
+
+(defun write-json (value &optional (stream *standard-output*))
+  "Write VALUE to STREAM as JSON. Hash tables and (:object KEY VALUE ...) lists
+become objects, with string or keyword keys; other lists and non-string vectors
+become arrays (use #() for an empty one). T and :TRUE are true, :FALSE is
+false, NIL and :NULL are null; numbers and strings are themselves."
+  (labels ((key-string (key)
+             (if (symbolp key) (string-downcase (symbol-name key)) key))
+           (write-object (pairs)
+             (write-char #\{ stream)
+             (loop for ((key . val) . more) on pairs
+                   do (write-string (json-string (key-string key)) stream)
+                      (write-char #\: stream)
+                      (emit val)
+                      (when more (write-char #\, stream)))
+             (write-char #\} stream))
+           (write-array (items)
+             (write-char #\[ stream)
+             (loop for (item . more) on items
+                   do (emit item)
+                      (when more (write-char #\, stream)))
+             (write-char #\] stream))
+           (emit (value)
+             (cond ((member value '(t :true)) (write-string "true" stream))
+                   ((eq value :false) (write-string "false" stream))
+                   ((member value '(nil :null)) (write-string "null" stream))
+                   ((stringp value) (write-string (json-string value) stream))
+                   ((integerp value) (format stream "~D" value))
+                   ((realp value)
+                    (let ((*read-default-float-format* 'double-float))
+                      (format stream "~F" (coerce value 'double-float))))
+                   ((hash-table-p value)
+                    (write-object (loop for key being the hash-keys of value using (hash-value val)
+                                        collect (cons key val))))
+                   ((and (consp value) (eq (first value) :object))
+                    (write-object (loop for (key val) on (rest value) by #'cddr
+                                        collect (cons key val))))
+                   ((listp value) (write-array value))
+                   ((vectorp value) (write-array (coerce value 'list)))
+                   (t (error "cannot write ~S as JSON" value)))))
+    (emit value)
+    value))
+
+(defun to-json (value)
+  "VALUE as a JSON string; see WRITE-JSON."
+  (with-output-to-string (out)
+    (write-json value out)))

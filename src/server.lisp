@@ -3,18 +3,23 @@
 ;;; Protocol, one request per connection.
 ;;;
 ;;; Client -> server: NUL-terminated UTF-8 fields
-;;;   "3" (protocol version), cwd, tty, argc, argv[0] .. argv[argc-1],
+;;;   "4" (protocol version), cwd, tty, pid, argc, argv[0] .. argv[argc-1],
 ;;;   envc, env[0] .. env[envc-1]
-;;; where tty is the client's controlling terminal ("" if none), argv[0] is
-;;; the command name and each env entry is NAME=value. The client sends
-;;; nothing more; the socket becoming readable means it went away.
+;;; where tty is the client's controlling terminal ("" if none), pid the
+;;; client's process id, argv[0] the command name and each env entry
+;;; NAME=value. Until the server asks for stdin the client sends nothing more,
+;;; so the socket becoming readable means it went away.
 ;;;
-;;; Server -> client: frames of a tag byte, a 4-byte big-endian length and the payload
+;;; Frames, both ways: a tag byte, a 4-byte big-endian length and the payload.
+;;; Server -> client:
 ;;;   #\O  stdout bytes
 ;;;   #\E  stderr bytes
+;;;   #\I  empty: the command reads stdin; the client starts forwarding it
 ;;;   #\X  exit status as decimal ASCII; always the last frame
+;;; Client -> server, only after #\I:
+;;;   #\D  stdin bytes; an empty #\D marks end of file
 
-(defparameter *protocol-version* "3")
+(defparameter *protocol-version* "4")
 (defparameter *flush-threshold* 16384)
 
 (defun default-socket-path ()
@@ -24,8 +29,9 @@
 
 ;;; Output frames
 
-(defstruct (connection (:constructor make-connection (stream)))
+(defstruct (connection (:constructor make-connection (stream fd)))
   stream
+  fd
   (lock (sb-thread:make-mutex :name "tool-server connection")))
 
 (defun send-frame (connection tag octets)
@@ -81,6 +87,90 @@ Fully buffered: output reaches the client on FINISH-OUTPUT or when the buffer fi
 (defmethod sb-gray:stream-finish-output ((stream frame-stream))
   (flush-frame-stream stream))
 
+;;; Standard input, forwarded by the client only once a command reads it
+
+(defclass client-input-stream (sb-gray:fundamental-character-input-stream)
+  ((connection :initarg :connection :reader connection)
+   (input :initform nil :accessor input
+          :documentation "Octet stream on the socket, made on the first read.")
+   (chars :initform "" :accessor chars)
+   (index :initform 0 :accessor index)
+   (partial :initform (make-array 0 :element-type '(unsigned-byte 8)) :accessor partial
+            :documentation "Bytes of a UTF-8 sequence the last frame cut in two.")
+   (eof :initform nil :accessor eof))
+  (:documentation "The client's stdin. The first read asks the client for it with an
+#\\I frame; it then arrives in #\\D frames."))
+
+(defun complete-utf-8-length (octets)
+  "How many of OCTETS end on a UTF-8 character boundary."
+  (let ((n (length octets)))
+    (loop for back from 1 to (min 3 n)
+          for byte = (aref octets (- n back))
+          do (cond ((< byte #x80) (return n))          ; ASCII
+                   ((>= byte #xC0)                      ; lead byte
+                    (let ((want (cond ((>= byte #xF0) 4) ((>= byte #xE0) 3) (t 2))))
+                      (return (if (>= back want) n (- n back)))))) ; else a continuation byte
+          finally (return n))))
+
+(defun read-input-frame (stream)
+  "Octets of the client's next #\\D frame; empty at end of file."
+  (let ((in (input stream)))
+    (let ((tag (read-byte in nil nil)))
+      (unless (eql tag (char-code #\D))
+        (return-from read-input-frame (make-array 0 :element-type '(unsigned-byte 8))))
+      (let* ((length (loop with n = 0 repeat 4 do (setf n (logior (ash n 8) (read-byte in))) finally (return n)))
+             (octets (make-array length :element-type '(unsigned-byte 8))))
+        (unless (= (read-sequence octets in) length)
+          (setf octets (make-array 0 :element-type '(unsigned-byte 8))))
+        octets))))
+
+(defun fill-client-input (stream)
+  "Read frames until there are characters or end of file; return whether there are characters."
+  (unless (input stream)
+    (let ((connection (connection stream)))
+      ;; A separate stream for reading, so that input never shares the buffers of
+      ;; the output stream other threads write frames to. It is never closed: the
+      ;; socket's own stream owns the fd.
+      (setf (input stream) (sb-sys:make-fd-stream (connection-fd connection)
+                                                  :input t :element-type '(unsigned-byte 8)
+                                                  :buffering :full)
+            ;; From now on the socket carries stdin, so it becoming readable no
+            ;; longer means the client left.
+            *client-socket-fd* nil)
+      (send-frame connection #\I (make-array 0 :element-type '(unsigned-byte 8)))))
+  (loop until (or (eof stream) (< (index stream) (length (chars stream))))
+        do (let ((octets (read-input-frame stream)))
+             (if (zerop (length octets))
+                 (setf (eof stream) t
+                       (chars stream) (sb-ext:octets-to-string (partial stream)
+                                                               :external-format '(:utf-8 :replacement #\?))
+                       (index stream) 0)
+                 (let* ((all (concatenate '(vector (unsigned-byte 8)) (partial stream) octets))
+                        (end (complete-utf-8-length all)))
+                   (setf (chars stream) (sb-ext:octets-to-string (coerce (subseq all 0 end) '(simple-array (unsigned-byte 8) (*)))
+                                                                 :external-format '(:utf-8 :replacement #\?))
+                         (index stream) 0
+                         (partial stream) (coerce (subseq all end) '(simple-array (unsigned-byte 8) (*))))))))
+  (< (index stream) (length (chars stream))))
+
+(defmethod sb-gray:stream-read-char ((stream client-input-stream))
+  (if (or (< (index stream) (length (chars stream))) (fill-client-input stream))
+      (prog1 (char (chars stream) (index stream))
+        (incf (index stream)))
+      :eof))
+
+(defmethod sb-gray:stream-unread-char ((stream client-input-stream) char)
+  (declare (ignore char))
+  (decf (index stream))
+  nil)
+
+(defmethod sb-gray:stream-listen ((stream client-input-stream))
+  (< (index stream) (length (chars stream))))
+
+(defmethod sb-gray:stream-clear-input ((stream client-input-stream))
+  (setf (index stream) (length (chars stream)))
+  nil)
+
 ;;; Requests
 
 (defun read-field (in)
@@ -95,8 +185,8 @@ Fully buffered: output reaches the client on FINISH-OUTPUT or when the buffer fi
                (t (vector-push-extend byte octets))))))
 
 (defun read-request (in)
-  "Return the client's cwd, argv, tty and environment, or NIL if the client
-sent nothing."
+  "Return the client's cwd, argv, tty, environment and pid, or NIL if the
+client sent nothing."
   (flet ((field () (or (read-field in) (error "truncated request"))))
     (let ((version (read-field in)))
       (when version
@@ -105,23 +195,25 @@ sent nothing."
                   or restart the server" version *protocol-version*))
         (let* ((cwd (field))
                (tty (field))
+               (pid (parse-integer (field) :junk-allowed t))
                (argc (parse-integer (field)))
                (argv (loop repeat argc collect (field)))
                (env (loop repeat (parse-integer (field)) collect (field))))
           (when (null argv)
             (error "empty argv"))
-          (values cwd argv (and (plusp (length tty)) tty) env))))))
+          (values cwd argv (and (plusp (length tty)) tty) env pid))))))
 
-(defun serve-request (connection cwd argv tty env socket-fd)
+(defun serve-request (connection cwd argv tty env pid)
   (let* ((out (make-instance 'frame-stream :connection connection :tag #\O))
          (err (make-instance 'frame-stream :connection connection :tag #\E))
          (status (let ((*standard-output* out)
                        (*error-output* err)
-                       (*standard-input* (make-concatenated-stream))
+                       (*standard-input* (make-instance 'client-input-stream :connection connection))
                        (*package* (find-package '#:tool-server-user))
                        (*client-tty* tty)
                        (*client-environment* env)
-                       (*client-socket-fd* socket-fd)
+                       (*client-pid* pid)
+                       (*client-socket-fd* (connection-fd connection))
                        (*default-pathname-defaults*
                          (uiop:parse-native-namestring cwd :ensure-directory t)))
                    (run-command argv))))
@@ -132,14 +224,12 @@ sent nothing."
 (defun handle-client (socket)
   (let* ((stream (sb-bsd-sockets:socket-make-stream
                   socket :input t :output t :element-type '(unsigned-byte 8) :buffering :full))
-         (connection (make-connection stream)))
+         (connection (make-connection stream (sb-bsd-sockets:socket-file-descriptor socket))))
     (unwind-protect
          (handler-case
-             (multiple-value-bind (cwd argv tty env) (read-request stream)
+             (multiple-value-bind (cwd argv tty env pid) (read-request stream)
                (when cwd
-                 (send-exit connection
-                            (serve-request connection cwd argv tty env
-                                           (sb-bsd-sockets:socket-file-descriptor socket)))))
+                 (send-exit connection (serve-request connection cwd argv tty env pid))))
            (serious-condition (condition)
              (log-message "~A" condition)
              (ignore-errors

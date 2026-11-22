@@ -3,13 +3,13 @@
   (:export
    ;; Defining commands
    #:defcommand #:fail #:exit-with #:command-failed
-   #:arg-pathname #:arg-directory #:*client-environment* #:client-getenv
+   #:arg-pathname #:arg-directory #:*client-environment* #:client-getenv #:*client-pid*
    #:*backtrace-on-error*
    ;; Caches
    #:defcache #:cached #:cache-get #:cache-put #:cache-remove #:clear-cache
    ;; Utilities
    #:capture-output #:run-streaming #:pmap #:make-command-thread #:run-in-background #:log-message
-   #:parse-json #:jget #:json-string
+   #:parse-json #:jget #:json-string #:write-json #:to-json
    ;; Terminal
    #:with-terminal #:terminal-size #:terminal-write #:terminal-flush #:read-key
    #:terminal-closed #:display-width #:fit-to-width #:fit-spans-to-width
