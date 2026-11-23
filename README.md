@@ -134,16 +134,25 @@ scanner thread in the image fills the registry from three sources:
   --scope user agents -- ~/.local/bin/agents-mcp`). The caller is found by
   walking up the process tree from the client to an agent's process.
 
-Issues and PRs need no branch naming. The PR is the one GitHub has for the
-branch, from the same batched lookup as git-worktree-status. The issue is
-taken from the first of these that answers:
+Issues and PRs need no branch naming. The PR is the first of these that
+answers:
+
+1. what the agent reported;
+2. the one GitHub has for the branch, from the same batched lookup as
+   git-worktree-status;
+3. the PR in the agent's repository that Claude Code last linked the session
+   to, as it does when the agent creates or pushes one, so an agent started on
+   the default branch that works in other worktrees is still placed;
+4. a PR URL, `PR N` or `pull request N` in the agent's first prompt.
+
+The issue is taken from the first of these that answers:
 
 1. what the agent reported, which is saved as `git config
    branch.<name>.issue`, so later agents on the branch inherit it;
 2. the PR's closing issues ("Fixes #N");
 3. GitHub's linked branches on your assigned issues, which is how `gh issue
    develop N` makes branches;
-4. an issue URL or `#N` in the agent's first prompt.
+4. an issue URL, `#N` or `issue N` in the agent's first prompt.
 
 An agent on someone else's PR counts as a review. An idle agent whose own PR
 waits for reviewers is shown waiting for them. GitHub is only asked about hosts
@@ -161,9 +170,12 @@ screen instead. These keys act on the selected agent through zellij:
 - `x` dismisses the agent until it changes.
 
 `agents -t` is a tree of your GitHub work: issues assigned to you, your PRs
-and review requests, grouped by repository. Each row shows the agents on it,
-and work without an agent is flagged. `s` starts a new agent on an item in its
-local worktree, in a new zellij pane. `t` switches between the two views, and
+and review requests, grouped by repository, followed by whatever else agents
+work on. Each row shows the agents on it, and work without an agent is
+flagged. `O` sorts each repository by PR number, issue number, title or PR
+author, and the filter matches authors too. `s` starts a new agent on an item
+in its local worktree, in a new zellij pane. `t` switches between the two
+views, and
 `?` lists every key. Repositories without agents can be added to
 `~/.config/tool-server/agents.sexp` as `(:repos ("~/work/api"))`, so their
 worktrees are found too.

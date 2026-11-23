@@ -23,7 +23,7 @@
   '((:needs-you . "1;33") (:working . "36") (:done . "32") (:waiting . "35") (:idle . "2") (:gone . "2")))
 
 (defparameter *inbox-help*
-  '("j k ↑ ↓  PgUp PgDn  Home End    move"
+  '("j k ↑ ↓  PgUp PgDn ^B ^F  Home End    move"
     "enter        jump to the agent's zellij pane and leave;  g  jump and stay"
     "r            reply: type a line into the agent's pane"
     "a  n         allow or deny the permission the agent asks for (Enter or Esc in its pane)"
@@ -38,13 +38,14 @@
     "Press any key to return."))
 
 (defparameter *tree-help*
-  '("j k ↑ ↓  PgUp PgDn  Home End    move"
+  '("j k ↑ ↓  PgUp PgDn ^B ^F  Home End    move"
     "enter        jump to the item's agent and leave, or open the item on GitHub;"
     "             on a repository, fold or unfold it"
     "g            jump to the agent and stay"
     "o            open the item on GitHub"
     "s            start a new agent on the item, in its worktree, in a new zellij pane"
     "z            fold or unfold the repository"
+    "O            sort by GitHub's order, PR number, issue number, title or author"
     "R            fetch your issues, PRs and review requests from GitHub again"
     "t  tab       switch to the inbox"
     "/            filter as you type; enter keeps it, esc drops it"
@@ -58,6 +59,7 @@
   reply                 ; the line being typed as a reply, or NIL
   preview preview-lines (preview-at 0) preview-for
   (folded '()) last-screen
+  order                 ; the work tree's sort: NIL or a key of *TREE-ORDERS*
   (agents '()) (generation -1)
   (worktrees (make-hash-table :test 'equal)) ; forge key or repo dir -> ((BRANCH . PATH) ...)
   (worktrees-at 0) worktrees-loading
@@ -148,7 +150,7 @@ in a line that FIT-SPANS-TO-WIDTH draws."
   "((:header STATE LABEL COUNT) | (:agent AGENT) ...) for the inbox."
   (let ((agents (remove-if (lambda (agent)
                              (or (hidden-in-inbox-p board agent)
-                                 (not (matches-filter-p board (ag-name agent) (agent-where agent)
+                                 (not (matches-filter-p board (ag-name agent) (agent-label agent) (agent-where agent)
                                                         (agent-work agent) (agent-doing agent)))))
                            (sorted-agents (bd-agents board)))))
     (loop for (state label) in *inbox-groups*
@@ -189,13 +191,15 @@ in a line that FIT-SPANS-TO-WIDTH draws."
                 (:needs-you (if (and (ag-pending agent) (uiop:string-prefix-p "Permission" (ag-pending agent)))
                                 "permission" "question"))
                 (:waiting (and (ag-waiting-on agent) (one-line (ag-waiting-on agent) 12)))
-                (t nil))))
+                (t nil)))
+         (right (format nil "~@[~A ~]~A " tag age))
+         (room (max 1 (- width 4 (display-width right)))))
     (fit-spans-to-width
      (right-aligned (list (cons (if selected "▶" " ") nil)
                           (cons (state-mark (ag-state agent)) (state-color (ag-state agent)))
-                          (cons (format nil " ~A" (or (ag-name agent) (subseq (ag-session-id agent) 0 8)))
+                          (cons (format nil " ~A" (fit-to-width (one-line (agent-label agent) room) room))
                                 (and selected "1")))
-                    (list (cons (format nil "~@[~A ~]~A " tag age) "2"))
+                    (list (cons right "2"))
                     width)
      width (and selected "7"))))
 
@@ -210,8 +214,9 @@ in a line that FIT-SPANS-TO-WIDTH draws."
                  (add (cons (concatenate 'string indent line) sgr)))))
       ;; Who and where
       (add (cons (state-symbol (ag-state agent)) (state-color (ag-state agent)))
-           (cons (format nil " ~A" (or (ag-name agent) (ag-session-id agent))) "1")
-           (cons (format nil "   ~:[no zellij pane~;~:*~A · pane ~A~]~@[ · up ~A~]"
+           (cons (format nil " ~A" (one-line (agent-label agent) (- width 2))) "1"))
+      (add (cons (format nil "~A · ~:[no zellij pane~;~:*~A · pane ~A~]~@[ · up ~A~]"
+                         (or (ag-name agent) (ag-session-id agent))
                          (ag-zellij-session agent) (ag-zellij-pane agent)
                          (and (ag-started agent) (human-age (- now (ag-started agent)))))
                  "2"))
@@ -233,7 +238,11 @@ in a line that FIT-SPANS-TO-WIDTH draws."
       (when (ag-pr agent)
         (let ((pr (pr-details forge (ag-pr agent))))
           (add (cons (format nil "PR #~D" (ag-pr agent)) "1")
-               (cons (format nil "~@[ ~A~]" (and pr (pr-info-title pr))) nil))
+               (cons (format nil "~@[ ~A~]" (and pr (pr-info-title pr))) nil)
+               (cons (case (ag-pr-source agent)
+                       (:session "  (linked in the session)") (:prompt "  (from the first prompt)")
+                       (t ""))
+                     "2"))
           (when pr
             (let ((checks (checks-text pr)))
               (add (cons "  " nil)
@@ -249,8 +258,6 @@ in a line that FIT-SPANS-TO-WIDTH draws."
                    nil)
              (cons (if (ag-reported-at agent) (format nil "  ~A ago" (short-age (- now (ag-reported-at agent)))) "")
                    "2")))
-      (when (and (null (ag-summary agent)) (ag-title agent))
-        (add (cons "Title: " "2") (cons (ag-title agent) nil)))
       (blank)
       ;; What it waits for
       (case (ag-state agent)
@@ -456,30 +463,91 @@ checked out where. The board shows what it last read meanwhile."
                                                      (lambda (agent)
                                                        (or (eql (ag-pr agent) (pr-info-number pr))
                                                            (equal (ag-branch agent) (pr-info-head-ref pr)))))))))))))
-      ;; Agents on no work item: their branch is the item.
-      (dolist (agent (sorted-agents (set-difference agents claimed)))
-        (let* ((forge (ag-forge agent))
-               (key (if forge (forge-key forge) (or (ag-repo agent) (ag-cwd agent) "")))
-               (label (if forge (format nil "~A/~A" (second forge) (third forge)) (repo-name agent))))
-          (add key label
-               (make-trow :key (list :agent (ag-session-id agent)) :kind :branch :forge forge
-                          :title (or (ag-summary agent) (ag-title agent) (ag-last-prompt agent) "")
-                          :number (ag-pr agent)
-                          :url (or (forge-url forge :pr (ag-pr agent)) (forge-url forge :issue (ag-issue agent)))
-                          :pr (pr-details forge (ag-pr agent))
-                          :branch (ag-branch agent) :worktree (ag-repo agent) :agents (list agent))))))
+      ;; Agents on no work item of yours: their PR, else their issue, else their
+      ;; branch is the item. Agents on the same PR or issue share its row.
+      (let ((rows (make-hash-table :test 'equal)))
+        (dolist (agent (sorted-agents (set-difference agents claimed)))
+          (let* ((forge (ag-forge agent))
+                 (key (if forge (forge-key forge) (or (ag-repo agent) (ag-cwd agent) "")))
+                 (label (if forge (format nil "~A/~A" (second forge) (third forge)) (repo-name agent)))
+                 (pr (and forge (ag-pr agent) (pr-details forge (ag-pr agent))))
+                 (item (cond ((and forge (ag-pr agent)) (list :pr key (ag-pr agent)))
+                             ((and forge (ag-issue agent)) (list :issue key (ag-issue agent)))))
+                 (shared (and item (gethash item rows))))
+            (if shared
+                (setf (trow-agents shared) (append (trow-agents shared) (list agent)))
+                (let ((row (case (first item)
+                             (:pr
+                              (make-trow :key item :kind :pr :forge forge :number (ag-pr agent)
+                                         :url (forge-url forge :pr (ag-pr agent)) :pr pr
+                                         :title (cond ((null pr) (agent-label agent))
+                                                      ((eq (ag-work-kind agent) :review)
+                                                       (format nil "~A: ~A" (pr-info-author pr) (pr-info-title pr)))
+                                                      (t (pr-info-title pr)))
+                                         :branch (if pr (pr-info-head-ref pr) (ag-branch agent))
+                                         :worktree (and pr (worktree-for board forge (list (pr-info-head-ref pr))))
+                                         :agents (list agent)))
+                             (:issue
+                              (make-trow :key item :kind :issue :forge forge :number (ag-issue agent)
+                                         :url (forge-url forge :issue (ag-issue agent))
+                                         :title (or (issue-title forge (ag-issue agent)) (agent-label agent))
+                                         :branch (ag-branch agent) :agents (list agent)))
+                             (t
+                              (make-trow :key (list :agent (ag-session-id agent)) :kind :branch :forge forge
+                                         :title (agent-label agent)
+                                         :branch (ag-branch agent) :worktree (ag-repo agent)
+                                         :agents (list agent))))))
+                  (when item (setf (gethash item rows) row))
+                  (add key label row)))))))
     (loop for key in (nreverse order)
           for (label . rows) = (gethash key groups)
           collect (list* label key (nreverse rows)))))
 
+(defparameter *tree-orders*
+  '((nil "GitHub's order") (:pr "PR number") (:issue "issue number") (:title "title") (:author "author"))
+  "The work tree's sorts, in the order O steps through them.")
+
+(defun tree-sort-key (order row)
+  "ROW's key for ORDER, or NIL when it has none. Numbers sort newest first."
+  (let ((pr (trow-pr row))
+        (kind (trow-kind row)))
+    (ecase order
+      (:pr (cond (pr (pr-info-number pr))
+                 ((member kind '(:pr :review)) (trow-number row))))
+      (:issue (cond ((eq kind :issue) (trow-number row))
+                    ((and pr (pr-info-closing pr)) (car (first (pr-info-closing pr))))
+                    (t (some #'ag-issue (trow-agents row)))))
+      (:title (if (and pr (member kind '(:pr :review))) (pr-info-title pr) (trow-title row)))
+      (:author (and pr (pr-info-author pr))))))
+
+(defun sort-tree-rows (order rows)
+  "ROWS sorted by ORDER, rows without a key last; as they are for NIL."
+  (flet ((before-p (a b)
+           (cond ((null a) nil)
+                 ((null b) t)
+                 ((numberp a) (> a b))
+                 (t (string-lessp a b)))))
+    (if (null order)
+        rows
+        (stable-sort (copy-list rows)
+                     (lambda (x y)
+                       (let ((a (tree-sort-key order x))
+                             (b (tree-sort-key order y)))
+                         (if (and (eq order :author) (equalp a b))
+                             (before-p (tree-sort-key :pr x) (tree-sort-key :pr y))
+                             (before-p a b))))))))
+
 (defun tree-rows (board)
-  "((:repo KEY LABEL COUNT) | (:item TROW) ...) for the tree, filtered and folded."
+  "((:repo KEY LABEL COUNT) | (:item TROW) ...) for the tree, filtered, sorted and folded."
   (loop for (label key . items) in (tree-groups board)
-        for shown = (remove-if-not (lambda (row)
-                                     (matches-filter-p board label (trow-title row) (trow-branch row)
-                                                       (and (trow-number row) (format nil "#~D" (trow-number row)))
-                                                       (format nil "~{~A~^ ~}" (mapcar #'ag-name (trow-agents row)))))
-                                   items)
+        for shown = (sort-tree-rows
+                     (bd-order board)
+                     (remove-if-not (lambda (row)
+                                      (matches-filter-p board label (trow-title row) (trow-branch row)
+                                                        (and (trow-number row) (format nil "#~D" (trow-number row)))
+                                                        (and (trow-pr row) (pr-info-author (trow-pr row)))
+                                                        (format nil "~{~A~^ ~}" (mapcar #'ag-name (trow-agents row)))))
+                                    items))
         when shown
           append (progn
                    (setf (trow-last (car (last shown))) t)
@@ -563,7 +631,8 @@ checked out where. The board shows what it last read meanwhile."
   (let* ((hosts (tree-hosts board))
          (items (remove nil (mapcar (lambda (host) (cache-get *work-items* host)) hosts)))
          (errors (remove nil (mapcar #'work-items-error items))))
-    (format nil " agents · work tree   ~:[~;loading GitHub… ~]~@[~A~]~:[~;  · no GitHub repositories among the agents~]"
+    (format nil " agents · work tree~@[ · by ~A~]   ~:[~;loading GitHub… ~]~@[~A~]~:[~;  · no GitHub repositories among the agents~]"
+            (and (bd-order board) (second (assoc (bd-order board) *tree-orders*)))
             (< (length items) (length hosts)) (first errors) (null hosts))))
 
 ;;; Screen
@@ -582,7 +651,7 @@ checked out where. The board shows what it last read meanwhile."
            (format nil "~@[ filter: ~A  ·~] enter jump  r reply  a/n allow/deny  x dismiss  o/i open  p screen  tab all  t tree  ? help  q quit"
                    (and (plusp (length (bd-filter board))) (bd-filter board))))
           (t
-           (format nil "~@[ filter: ~A  ·~] enter jump/open  s start agent  o open  z fold  R refresh  t inbox  ? help  q quit"
+           (format nil "~@[ filter: ~A  ·~] enter jump/open  s start agent  o open  O sort  z fold  R refresh  t inbox  ? help  q quit"
                    (and (plusp (length (bd-filter board))) (bd-filter board)))))))
 
 (defun board-draw (board rows)
@@ -698,8 +767,8 @@ checked out where. The board shows what it last read meanwhile."
     (case key
       ((:up #\k #.(code-char 16)) (board-move board rows -1) nil)
       ((:down #\j #.(code-char 14)) (board-move board rows 1) nil)
-      (:page-up (board-move board rows (- page)) nil)
-      (:page-down (board-move board rows page) nil)
+      ((:page-up #.(code-char 2)) (board-move board rows (- page)) nil)
+      ((:page-down #.(code-char 6)) (board-move board rows page) nil)
       (:home (board-move board rows most-negative-fixnum) nil)
       (:end (board-move board rows most-positive-fixnum) nil)
       (:enter
@@ -739,6 +808,12 @@ checked out where. The board shows what it last read meanwhile."
              (refresh-work-items (tree-hosts board))
              (setf (bd-worktrees-at board) 0)
              (setf (bd-message board) "Fetching from GitHub…"))
+       nil)
+      (#\O (unless inbox
+             (let ((next (or (second (member (bd-order board) *tree-orders* :key #'first))
+                             (first *tree-orders*))))
+               (setf (bd-order board) (first next)
+                     (bd-message board) (format nil "Sorted by ~A" (second next)))))
        nil)
       (#\t (setf (bd-view board) (if inbox :tree :inbox) (bd-cursor board) nil (bd-top board) 0) nil)
       (:tab (if inbox

@@ -234,8 +234,11 @@ work items of HOSTS. Anything already being fetched is skipped."
          (branch (ag-branch agent))
          (mapped (and forge branch (cache-get *pull-requests* (pr-key forge branch))))
          (reported (ag-reported-at agent)))
-    (when (and mapped (pr-number mapped) (not (and reported (ag-pr agent))))
-      (setf (ag-pr agent) (pr-number mapped)))
+    (unless (eq (ag-pr-source agent) :reported)
+      (cond ((and mapped (pr-number mapped))
+             (setf (ag-pr agent) (pr-number mapped) (ag-pr-source agent) :branch))
+            ((eq (ag-pr-source agent) :branch)  ; left that branch
+             (setf (ag-pr agent) nil (ag-pr-source agent) nil))))
     (let ((pr (pr-details forge (ag-pr agent)))
           (viewer (viewer-login forge)))
       (when pr

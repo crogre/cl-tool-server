@@ -132,12 +132,33 @@
 ;;; References, config, ancestry
 
 (deftest issue-references
-  (check (equal (call "mentioned-reference" "Fix https://github.com/acme/api/issues/4182 please") '(:issue 4182)))
-  (check (equal (call "mentioned-reference" "review https://github.com/acme/api/pull/881") '(:pr 881)))
-  (check (equal (call "mentioned-reference" "look at #77 and #78") '(:issue 77)))
-  (check (equal (call "mentioned-reference" "see #12 then /pull/9") '(:issue 12)) "the first one wins")
-  (check (null (call "mentioned-reference" "color #fff and a#1")))
-  (check (null (call "mentioned-reference" nil))))
+  (flet ((ref (text) (call "mentioned-reference" text)))
+    (check (equal (ref "Fix https://github.com/acme/api/issues/4182 please") '(:issue 4182 "acme/api")))
+    (check (equal (ref "review https://github.com/acme/api/pull/881") '(:pr 881 "acme/api")))
+    (check (equal (ref "look at #77 and #78") '(:issue 77 nil)))
+    (check (equal (ref "see #12 then /pull/9") '(:issue 12 nil)) "the first one wins")
+    (check (equal (ref "Looking at issue 8247, I want") '(:issue 8247 nil)))
+    (check (equal (ref "Main-truck PR 12195 Bazel build") '(:pr 12195 nil)))
+    (check (equal (ref "review PR #12195") '(:pr 12195 nil)) "PR before # makes it a PR")
+    (check (equal (ref "the pull request 55 is stale") '(:pr 55 nil)))
+    (check (null (ref "a prompt 5 and issues galore")) "words inside words")
+    (check (null (ref "color #fff and a#1")))
+    (check (null (ref nil)))))
+
+(deftest work-from-the-session
+  (let ((agent (call "make-agent" :session-id "w" :forge '("github.com" "acme" "api")
+                                  :first-prompt "Help me review https://github.com/other/lib/pull/3")))
+    (call "resolve-work" agent)
+    (check (null (call "ag-pr" agent)) "another repository's PR")
+    (dolist (link '("{\"type\":\"pr-link\",\"prNumber\":40,\"prRepository\":\"acme/api\"}"
+                    "{\"type\":\"pr-link\",\"prNumber\":7,\"prRepository\":\"other/lib\"}"))
+      (call "apply-transcript-entry" agent (parse-json link) nil))
+    (call "resolve-work" agent)
+    (check (eql (call "ag-pr" agent) 40) "the newest linked PR of its own repository")
+    (check (eq (call "ag-pr-source" agent) :session))
+    (call "report-status" agent :pr 41)
+    (call "resolve-work" agent)
+    (check (eql (call "ag-pr" agent) 41) "a reported PR stays")))
 
 (deftest git-config-parsing
   (let ((config (call "parse-git-config"
@@ -263,6 +284,51 @@
     (check (equal (mapcar #'car spans) '("ab" "cd"))))
   (let ((spans (call "clip-spans" (list (cons "ab" nil)) 4)))
     (check (= (reduce #'+ spans :key (lambda (s) (length (car s)))) 4) "padded")))
+
+(deftest inbox-rows-show-titles
+  (let ((agent (call "make-agent" :session-id "s1" :name "main-df" :state :done :state-since 0)))
+    (check (equal (call "agent-label" agent) "main-df") "name when nothing better")
+    (setf (slot-value agent (u "summary")) "Retry webhooks")
+    (check (equal (call "agent-label" agent) "Retry webhooks"))
+    (setf (slot-value agent (u "title")) "Fix the flaky webhook retries in the ledger service")
+    (check (equal (call "agent-label" agent) "Fix the flaky webhook retries in the ledger service"))
+    (let ((line (with-output-to-string (out)
+                  (let ((escape nil))
+                    (loop for char across (call "inbox-list-line" agent 30 nil 60)
+                          do (cond ((char= char #\Esc) (setf escape t))
+                                   ((not escape) (write-char char out))
+                                   ((char= char #\m) (setf escape nil))))))))
+      (check (= (display-width line) 30))
+      (check (search "Fix the flaky" line))
+      (check (search "1m" line) "age survives a long title"))))
+
+(deftest tree-places-agents-off-your-items
+  (let* ((forge '("forge.invalid" "acme" "api"))
+         (agents (list (call "make-agent" :session-id "a" :name "a" :forge forge :branch "main" :pr 7)
+                       (call "make-agent" :session-id "b" :name "b" :forge forge :branch "main" :pr 7)
+                       (call "make-agent" :session-id "c" :name "c" :forge forge :branch "main" :issue 9)
+                       (call "make-agent" :session-id "d" :name "d" :forge forge :branch "main")))
+         (rows (cddr (first (call "tree-groups" (call "make-board" :agents agents))))))
+    (check (equal (mapcar (u "trow-kind") rows) '(:pr :issue :branch)))
+    (check (equal (mapcar (u "trow-number") rows) '(7 9 nil)))
+    (check (= (length (call "trow-agents" (first rows))) 2) "agents on one PR share its row")))
+
+(deftest tree-sorting
+  (flet ((pr (number author title &optional closing)
+           (call "make-trow" :kind :pr :number number :title title
+                             :pr (call "make-pr-info" :number number :author author :title title
+                                                      :closing (and closing (list (cons closing "x"))))))
+         (numbers (order rows) (mapcar (u "trow-number") (call "sort-tree-rows" order rows))))
+    (let ((rows (list (pr 10 "taylor" "Bump bazel" 3)
+                      (call "make-trow" :kind :issue :number 5 :title "add cache")
+                      (pr 30 "ann" "Zap it")
+                      (pr 20 "taylor" "add tests" 7)
+                      (call "make-trow" :kind :branch :title "Investigate"))))
+      (check (equal (numbers nil rows) '(10 5 30 20 nil)) "GitHub's order")
+      (check (equal (numbers :pr rows) '(30 20 10 5 nil)) "newest PR first, rows without one last")
+      (check (equal (numbers :issue rows) '(20 5 10 30 nil)) "issues, PRs by the issue they close")
+      (check (equal (numbers :title rows) '(5 20 10 nil 30)))
+      (check (equal (numbers :author rows) '(30 20 10 5 nil)) "author, then newest PR"))))
 
 (deftest char-widths
   (check (= (display-width "⠋") 1) "braille spinner")

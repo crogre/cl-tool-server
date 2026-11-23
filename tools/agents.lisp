@@ -27,7 +27,8 @@
   zellij-session zellij-pane
   cwd repo forge branch
   ;; What the agent reported, or what was worked out: see RESOLVE-WORK.
-  issue issue-source pr work-kind summary waiting-on reported-at
+  issue issue-source pr pr-source work-kind summary waiting-on reported-at
+  (session-prs '())       ; (OWNER/NAME . NUMBER) Claude Code linked the session to, newest first
   (state :idle) (state-since 0)
   pending                 ; what it waits on you for: a permission or a question
   last-message            ; its last words at the end of a turn
@@ -184,23 +185,47 @@ Section and key names are downcased; subsections keep their case."
 
 ;;; Issue and PR references in free text, such as an agent's first prompt
 
+(defparameter *reference-words* '(("pull request" :pr) ("pr" :pr) ("issue" :issue))
+  "Words that name an issue or PR when a number, maybe after #, follows them.")
+
+(defun url-repository (text end)
+  "The OWNER/NAME of the URL path in TEXT that ends at END, or NIL."
+  (let* ((slash (position #\/ text :end end :from-end t))
+         (before (and slash (position #\/ text :end slash :from-end t))))
+    (when (and slash before (< (1+ before) slash) (< (1+ slash) end))
+      (subseq text (1+ before) end))))
+
 (defun mentioned-reference (text)
-  "The first issue or PR TEXT names, as (KIND NUMBER), KIND :ISSUE or :PR, or NIL.
-Recognizes GitHub URLs (…/issues/N, …/pull/N) and #N."
+  "The first issue or PR TEXT names, as (KIND NUMBER REPOSITORY), KIND :ISSUE or
+:PR and REPOSITORY the OWNER/NAME of a URL's, else NIL. Recognizes GitHub URLs
+(…/issues/N, …/pull/N), #N, and issue N, PR N or pull request N."
   (when text
     (let ((best nil))
-      (flet ((consider (position kind number)
-               (when (and number (or (null best) (< position (first best))))
-                 (setf best (list position kind number)))))
+      (labels ((consider (position kind number &optional repository)
+                 (when (and number (or (null best) (< position (first best))))
+                   (setf best (list position kind number repository))))
+               (word-start-p (at)
+                 (or (zerop at) (not (alphanumericp (char text (1- at))))))
+               (number-after (at)
+                 (let ((at (or (position-if-not (lambda (c) (member c '(#\Space #\#))) text :start at)
+                               (length text))))
+                   (and (< at (length text)) (digit-char-p (char text at))
+                        (parse-integer text :start at :junk-allowed t)))))
         (loop for (marker kind) in '(("/issues/" :issue) ("/pull/" :pr))
               for at = (search marker text)
               when at
-                do (consider at kind (parse-integer text :start (+ at (length marker)) :junk-allowed t)))
+                do (consider at kind (parse-integer text :start (+ at (length marker)) :junk-allowed t)
+                             (url-repository text at)))
+        (loop for (word kind) in *reference-words*
+              do (loop for at = (search word text :test #'char-equal)
+                         then (search word text :test #'char-equal :start2 (1+ at))
+                       while at
+                       when (and (word-start-p at) (number-after (+ at (length word))))
+                         do (consider at kind (number-after (+ at (length word))))
+                            (return)))
         (loop for at = (position #\# text) then (position #\# text :start (1+ at))
               while at
-              when (and (or (zerop at) (not (alphanumericp (char text (1- at)))))
-                        (< (1+ at) (length text))
-                        (digit-char-p (char text (1+ at))))
+              when (and (word-start-p at) (< (1+ at) (length text)) (digit-char-p (char text (1+ at))))
                 do (consider at :issue (parse-integer text :start (1+ at) :junk-allowed t))
                    (return)))
       (and best (rest best)))))
@@ -320,6 +345,13 @@ which hooks do instead when they run."
         (setf (ag-branch agent) branch)))
     (cond ((equal type "ai-title") (setf (ag-title agent) (jget entry "aiTitle")))
           ((equal type "last-prompt") (setf (ag-last-prompt agent) (jget entry "lastPrompt")))
+          ((equal type "pr-link")
+           (let ((repository (jget entry "prRepository"))
+                 (number (jget entry "prNumber")))
+             (when (and (stringp repository) (integerp number))
+               (setf (ag-session-prs agent)
+                     (acons repository number
+                            (remove repository (ag-session-prs agent) :key #'car :test #'string-equal))))))
           ((equal type "user")
            (let ((prompt (user-prompt entry)))
              (when prompt
@@ -427,16 +459,32 @@ continue from. Called without the lock: only file reads."
 or waiting state from GitHub data. Called once per scan, in order, without
 the lock, after the local steps. They must not wait on the network.")
 
+(defun forge-repository-p (forge repository)
+  "Whether REPOSITORY, an OWNER/NAME or NIL for unknown, may be FORGE's."
+  (or (null repository) (null forge)
+      (string-equal repository (format nil "~A/~A" (second forge) (third forge)))))
+
 (defun resolve-work (agent)
-  "Fill AGENT's issue from what is known locally: a reported issue stays; else
-the branch's recorded issue; else one named in the first prompt."
-  (unless (eq (ag-issue-source agent) :reported)
-    (let ((recorded (branch-issue agent))
-          (mentioned (mentioned-reference (ag-first-prompt agent))))
-      (cond (recorded (setf (ag-issue agent) recorded (ag-issue-source agent) :branch))
-            ((member (ag-issue-source agent) '(:pr :linked)))  ; GitHub knows better
-            ((eq (first mentioned) :issue)
-             (setf (ag-issue agent) (second mentioned) (ag-issue-source agent) :prompt))))))
+  "Fill AGENT's issue and PR from what is known locally. A reported issue stays;
+else the branch's recorded issue; else one named in the first prompt. A
+reported PR stays; else the one Claude Code last linked the session to; else
+one named in the first prompt. The branch's own PR overrides both later, in
+APPLY-GITHUB."
+  (let* ((forge (ag-forge agent))
+         (mentioned (mentioned-reference (ag-first-prompt agent)))
+         (mentioned (and (forge-repository-p forge (third mentioned)) mentioned)))
+    (unless (eq (ag-issue-source agent) :reported)
+      (let ((recorded (branch-issue agent)))
+        (cond (recorded (setf (ag-issue agent) recorded (ag-issue-source agent) :branch))
+              ((member (ag-issue-source agent) '(:pr :linked)))  ; GitHub knows better
+              ((eq (first mentioned) :issue)
+               (setf (ag-issue agent) (second mentioned) (ag-issue-source agent) :prompt)))))
+    (unless (member (ag-pr-source agent) '(:reported :branch))
+      (let ((linked (and forge (find-if (lambda (repository) (forge-repository-p forge repository))
+                                        (ag-session-prs agent) :key #'car))))
+        (cond (linked (setf (ag-pr agent) (cdr linked) (ag-pr-source agent) :session))
+              ((eq (first mentioned) :pr)
+               (setf (ag-pr agent) (second mentioned) (ag-pr-source agent) :prompt)))))))
 
 (defun resolve-all-work ()
   (let ((agents (sb-thread:with-recursive-lock (*agents-lock*)
@@ -633,9 +681,9 @@ config, so a later agent on the branch inherits it."
   (with-agents-lock ()
     (when clear
       (setf (ag-issue agent) nil (ag-issue-source agent) nil (ag-pr agent) nil
-            (ag-work-kind agent) nil (ag-summary agent) nil (ag-waiting-on agent) nil))
+            (ag-pr-source agent) nil (ag-work-kind agent) nil (ag-summary agent) nil (ag-waiting-on agent) nil))
     (when issue (setf (ag-issue agent) issue (ag-issue-source agent) :reported))
-    (when pr (setf (ag-pr agent) pr))
+    (when pr (setf (ag-pr agent) pr (ag-pr-source agent) :reported))
     (when kind
       (setf (ag-work-kind agent) kind)
       (unless (eq kind :waiting) (setf (ag-waiting-on agent) nil)))
@@ -726,6 +774,11 @@ branch (git config branch.<name>.issue). --clear forgets earlier reports."
    (format nil "~@[~A ~]~@[#~D ~]~@[PR #~D~]"
            (and (member (ag-work-kind agent) '(:review :investigate)) (string-downcase (ag-work-kind agent)))
            (ag-issue agent) (ag-pr agent))))
+
+(defun agent-label (agent)
+  "What a person would call AGENT: its session title, else what it does."
+  (or (ag-title agent) (ag-summary agent) (ag-first-prompt agent) (ag-last-prompt agent)
+      (ag-name agent) (subseq (ag-session-id agent) 0 8)))
 
 (defun agent-doing (agent)
   "One line on what AGENT does or waits for."
