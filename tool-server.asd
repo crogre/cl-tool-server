@@ -9,6 +9,7 @@
                              (:file "commands")
                              (:file "cache")
                              (:file "util")
+                             (:file "record")
                              (:file "json")
                              (:file "terminal")
                              (:file "server")

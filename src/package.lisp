@@ -7,6 +7,8 @@
    #:*backtrace-on-error*
    ;; Caches
    #:defcache #:cached #:cache-get #:cache-put #:cache-remove #:clear-cache
+   ;; State
+   #:defrecord #:copy-instance #:make-counter #:counter-value
    ;; Utilities
    #:capture-output #:run-streaming #:pmap #:make-command-thread #:run-in-background #:log-message
    #:parse-json #:jget #:json-string #:write-json #:to-json

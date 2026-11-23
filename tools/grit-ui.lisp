@@ -24,7 +24,7 @@
     (:staged "Staged changes")
     (:recent "Recent commits")))
 
-(defstruct (app (:conc-name app-))
+(defrecord (app (:conc-name app-))
   repo terminal
   (status (make-status))
   loaded
@@ -65,7 +65,7 @@
 
 ;;; Building the status page
 
-(defstruct build
+(defrecord build
   (lines (make-array 0 :adjustable t :fill-pointer 0))
   (targets (make-array 0 :adjustable t :fill-pointer 0))
   (target-lines (make-array 0 :adjustable t :fill-pointer 0))

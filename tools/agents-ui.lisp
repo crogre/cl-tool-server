@@ -53,7 +53,7 @@
     ""
     "Press any key to return."))
 
-(defstruct (board (:conc-name bd-))
+(defrecord (board (:conc-name bd-))
   terminal (view :inbox) all cursor (top 0)
   (filter "") editing help message
   reply                 ; the line being typed as a reply, or NIL
@@ -67,7 +67,7 @@
 
 ;;; A row of the work tree: an issue, a PR or an agent's branch, with the
 ;;; agents on it. LAST marks the last row of its repository.
-(defstruct trow key kind forge number title url pr agents worktree branch last)
+(defrecord trow key kind forge number title url pr agents worktree branch last)
 
 ;;; Drawing helpers
 

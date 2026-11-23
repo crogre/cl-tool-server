@@ -37,7 +37,7 @@
 (defparameter *column-marks*
   '((:pick . " ◆") (:asc . " ▲") (:desc . " ▼") (:state-asc . " ▲▲") (:state-desc . " ▼▼")))
 
-(defstruct (ui (:conc-name ui-))
+(defrecord (ui (:conc-name ui-))
   terminal directories repos
   (cursor-path nil)
   (top 0)
@@ -48,7 +48,7 @@
   (message nil)            ; shown in the status bar until the next key
   (busy nil)               ; status bar text while checking or deleting
   (loading nil)
-  (scan-done 0 :type sb-ext:word)
+  (scan-done (make-counter))
   (scan-total 0)
   (pr-note nil)
   (help nil)
@@ -58,7 +58,7 @@
   (quitting nil)           ; left, but waiting for deletes to finish
   (last-screen nil))
 
-(defstruct (deletion (:conc-name del-))
+(defrecord (deletion (:conc-name del-))
   "Worktrees queued for removal, worked off one at a time by WORKER. The UI
 thread only reads this, under LOCK, and draws it."
   (lock (sb-thread:make-mutex :name "worktree ui deletes"))
@@ -102,7 +102,7 @@ thread only reads this, under LOCK, and draws it."
         (repos (ui-repos ui))
         (worktrees (ui-worktrees ui)))
     (setf (ui-loading ui) t
-          (ui-scan-done ui) 0
+          (counter-value (ui-scan-done ui)) 0
           (ui-scan-total ui) (length worktrees))
     (make-command-thread
      (lambda ()
@@ -126,7 +126,7 @@ thread only reads this, under LOCK, and draws it."
              (pmap (lambda (wt)
                      (unless (ui-closed ui)
                        (apply-scan wt (scan-worktree (wt-path wt) refresh) now))
-                     (sb-ext:atomic-incf (ui-scan-done ui)))
+                     (sb-ext:atomic-incf (counter-value (ui-scan-done ui))))
                    worktrees :workers *git-workers*)
              (let ((failures (and pr-thread (sb-thread:join-thread pr-thread))))
                (when failures
@@ -249,8 +249,8 @@ the sorted one, newest commit first when none is."
                  (and (del-current d) (abbreviate-home (del-current d))))))
       ((ui-loading ui)
        (format nil "Loading ~C [~A] ~D/~D~@[  ·  ~A~]" (spinner)
-               (progress-bar (ui-scan-done ui) (ui-scan-total ui) 16)
-               (ui-scan-done ui) (ui-scan-total ui) (ui-pr-note ui)))
+               (progress-bar (counter-value (ui-scan-done ui)) (ui-scan-total ui) 16)
+               (counter-value (ui-scan-done ui)) (ui-scan-total ui) (ui-pr-note ui)))
       (t
        (let* ((paths (mapcar (lambda (entry) (wt-path (car entry))) view))
               (marked (length (ui-marked ui)))

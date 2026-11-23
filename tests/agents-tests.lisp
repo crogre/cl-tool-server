@@ -335,3 +335,15 @@
   (check (= (display-width "●◐◆◌○") 5))
   (check (= (display-width "✅") 2))
   (check (= (display-width "💩") 2)))
+
+(defrecord (live-record (:conc-name lr-)) a)
+
+(deftest records-take-new-slots-live
+  ;; The registry and open views keep their instances across a reload.
+  (let ((record (make-live-record :a 1)))
+    (handler-bind ((warning #'muffle-warning))
+      (eval '(defrecord (live-record (:conc-name lr-)) a (b (list :fresh)))))
+    (check (eql (funcall 'lr-a record) 1))
+    (check (equal (funcall 'lr-b record) '(:fresh)) "a new slot gets its initform")
+    (check (equal (funcall 'lr-b (funcall 'copy-live-record record)) '(:fresh)))
+    (check (funcall 'live-record-p record))))

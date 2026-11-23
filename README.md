@@ -247,6 +247,15 @@ running image. Caches survive the reload. With `--repl` or SLY, you can
 also redefine functions directly. Other built-ins are `eval`, `cache-stats`,
 `cache-clear`, `slynk` and `shutdown`.
 
+Define a tool's data with `defrecord`, not `defstruct`. It takes the same
+syntax (a docstring, slots as `name` or `(name initform)`, `:conc-name` and
+`:constructor`) and defines `make-`, `-p` and `copy-` the same way, but it
+makes a class. The registry, caches and open views keep their instances
+across a reload. When a class gains a slot, those instances get the slot with
+its initform. A structure that changes shape breaks every live instance
+instead. A slot that threads bump with `sb-ext:atomic-incf` holds a
+`make-counter`, whose `counter-value` is a structure slot.
+
 ## Protocol
 
 There is one request per connection. The client sends NUL-terminated UTF-8

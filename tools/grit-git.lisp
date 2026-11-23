@@ -83,7 +83,7 @@ to BASE-ENVIRONMENT alone."
         (concatenate 'string "…" (subseq flat (- (length flat) limit)))
         flat)))
 
-(defstruct repo
+(defrecord repo
   "WORKDIR is the top of the worktree; GIT-DIR its own git directory, which for
 a linked worktree is not the shared one. Both are native, without a trailing /."
   workdir git-dir (empty-tree nil))
@@ -157,19 +157,19 @@ with git's message if it fails."
 
 ;;; Status
 
-(defstruct entry
+(defrecord entry
   "A commit in a log. REFS are (NAME . KIND), KIND one of :HEAD :BRANCH :REMOTE :TAG."
   oid short parents author time summary refs)
 
-(defstruct change
+(defrecord change
   "KIND is one of :ADDED :MODIFIED :DELETED :RENAMED :TYPECHANGE."
   path old-path kind)
 
-(defstruct upstream name short-oid summary (ahead 0) (behind 0))
+(defrecord upstream name short-oid summary (ahead 0) (behind 0))
 
-(defstruct rebase-state head-name current total conflicts)
+(defrecord rebase-state head-name current total conflicts)
 
-(defstruct status
+(defrecord status
   "BRANCH is NIL when HEAD is detached or unborn; OID is NIL when unborn."
   branch detached oid summary upstream tag rebase
   untracked unstaged staged conflicted recent-commits)
@@ -347,14 +347,14 @@ the most recent commits."
 
 ;;; Diffs
 
-(defstruct diff-line
+(defrecord diff-line
   "KIND is :CONTEXT, :ADD or :DEL. RAW is the line as git wrote it, in
 Latin-1; TEXT is for display. NO-EOL marks a line without a final newline."
   kind raw text no-eol)
 
-(defstruct hunk header old-start old-count new-start new-count lines)
+(defrecord hunk header old-start old-count new-start new-count lines)
 
-(defstruct file-patch
+(defrecord file-patch
   "HEADER holds git's lines before the first hunk. MINUS and PLUS are the
 labels of the --- and +++ lines, \"/dev/null\" for a missing side."
   path header minus plus mode binary hunks)
@@ -766,7 +766,7 @@ state stays for the user, or for continuing."
 
 ;;; Remotes
 
-(defstruct push-spec remote local-branch remote-branch set-upstream)
+(defrecord push-spec remote local-branch remote-branch set-upstream)
 
 (defun config (repo key)
   (let ((out (git-ok repo "config" "--get" key)))
@@ -848,7 +848,7 @@ rebase onto it, which may stop at a conflict (:REBASED)."
 
 ;;; Worktrees
 
-(defstruct worktree path branch head-short current main locked)
+(defrecord worktree path branch head-short current main locked)
 
 (defun same-directory-p (a b)
   (flet ((true (path) (ignore-errors (namestring (truename (uiop:parse-native-namestring
@@ -887,7 +887,7 @@ checked out, creating the branch at HEAD if it does not exist."
 
 ;;; Commit detail and diffs between commits
 
-(defstruct commit-detail oid author email time message parents patches)
+(defrecord commit-detail oid author email time message parents patches)
 
 (defun commit-detail (repo oid)
   "OID's header, message and its patches against its first parent (against

@@ -22,7 +22,7 @@
 (defparameter *states* '(:needs-you :working :done :waiting :idle :gone)
   "Agent states, most urgent first.")
 
-(defstruct (agent (:conc-name ag-))
+(defrecord (agent (:conc-name ag-))
   session-id name pid started kind
   zellij-session zellij-pane
   cwd repo forge branch
@@ -41,7 +41,6 @@
 
 (defvar *agents* (make-hash-table :test 'equal :synchronized t) "Session id -> AGENT.")
 (defvar *agents-lock* (sb-thread:make-mutex :name "agents"))
-(defstruct (counter (:constructor make-counter ())) (value 0 :type sb-ext:word))
 (defvar *agents-generation* (make-counter) "Bumped on every change to the registry.")
 
 (defun agents-generation ()

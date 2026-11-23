@@ -37,14 +37,14 @@ PR is believed, since one can appear at any moment. Merged PRs are final.")
 (defcache *pull-requests*
   "(FORGE-KEY . BRANCH) -> PR, what GitHub last said about the branch.")
 
-(defstruct (worktree (:conc-name wt-))
+(defrecord (worktree (:conc-name wt-))
   "PR is the PR cell, NIL until known; SCANNED is set once AGE and DIRTY are."
   path repo forge branch note age dirty scanned pr)
 
-(defstruct (repo (:constructor %make-repo))
+(defrecord (repo (:constructor %make-repo))
   dir worktrees default-branch heads)
 
-(defstruct pr
+(defrecord pr
   "NUMBER is NIL when the branch has no PR. SHA is the remote-tracking ref when
 the mapping was taken; MAPPED and CHECKED are when the mapping and the state
 were last confirmed."

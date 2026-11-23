@@ -167,7 +167,7 @@ mapping each entry to its row, NIL where hidden."
                          do (vector-pop lanes))))))
     (values rows entry-rows)))
 
-(defstruct (log-view (:constructor %make-log-view))
+(defrecord (log-view (:constructor %make-log-view))
   entries scope (cursor 0) (scroll 0) rows entry-rows (folded '()) reach)
 
 (defun make-log-view (entries scope)

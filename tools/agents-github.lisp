@@ -10,16 +10,16 @@
 (defparameter *work-items-ttl* 120 "Seconds before work items are fetched again.")
 (defparameter *work-items-limit* 50 "Items fetched per kind of work item.")
 
-(defstruct pr-info
+(defrecord pr-info
   number title url state draft author head-ref review-decision checks
   reviewers  ; logins or team names asked to review
   reviews    ; ((LOGIN . STATE) ...), each reviewer's latest
   closing    ; ((NUMBER . TITLE) ...), issues the PR closes
   forge fetched)
 
-(defstruct issue-info number title url forge linked-branches)
+(defrecord issue-info number title url forge linked-branches)
 
-(defstruct work-items viewer issues authored reviewing fetched error)
+(defrecord work-items viewer issues authored reviewing fetched error)
 
 (defcache *pr-details* "(FORGE-KEY . NUMBER) -> PR-INFO.")
 (defcache *work-items* "Host -> WORK-ITEMS.")
