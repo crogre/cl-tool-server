@@ -306,9 +306,9 @@ in a line that FIT-SPANS-TO-WIDTH draws."
 (defun inbox-title (board)
   (let* ((agents (remove :gone (bd-agents board) :key #'ag-state))
          (count (lambda (state) (count state agents :key #'ag-state))))
-    (format nil " agents · inbox~:[~; (all)~]   ~D live · ~D need you · ~D working · ~D done · ~D waiting"
+    (format nil " agents · inbox~:[~; (all)~]   ~D live · ~D need you · ~D working · ~D done · ~D waiting · ~D idle~:[ (Tab)~;~]"
             (bd-all board) (length agents) (funcall count :needs-you) (funcall count :working)
-            (funcall count :done) (funcall count :waiting))))
+            (funcall count :done) (funcall count :waiting) (funcall count :idle) (bd-all board))))
 
 (defun draw-inbox (board rows cols height now)
   "Body lines of the inbox: the list and the selected agent's details."
