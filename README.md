@@ -124,15 +124,32 @@ scanner thread in the image fills the registry from three sources:
   permission prompt or a question, and the agent's zellij pane. `agents
   --print-hooks` prints the settings.json fragment to merge into
   `~/.claude/settings.json`. It runs `agent-hook` on each event,
-  asynchronously except for SessionStart. That reply tells each new agent its
-  name and how to report its work. The fragment also allows `agent-status` and
-  the MCP tools, so they don't prompt.
-- **The agents themselves.** An agent runs `agent-status [--issue N] [--pr N]
-  [--kind implement|review|waiting|investigate] [--waiting-on WHO]
+  asynchronously except for SessionStart and SubagentStart. Their replies tell
+  each new agent and subagent its name and how to report its work. The
+  fragment also allows `agent-status` and the MCP tools, so they don't prompt.
+- **The agents themselves.** An agent runs `agent-status [--sub LABEL
+  [--title TEXT]] [--issue N] [--pr N]
+  [--kind implement|review|waiting|investigate|done] [--waiting-on WHO]
   [SUMMARY...]` to say what it works on. It can also use the `report_status`
   and `list_agents` tools of the `agents-mcp` MCP server (`claude mcp add
   --scope user agents -- ~/.local/bin/agents-mcp`). The caller is found by
   walking up the process tree from the client to an agent's process.
+
+Subagents that a session starts with the Agent tool run in the session's own
+process, so only reports and hooks show them. A report with `--sub LABEL`
+(`"sub"` in `report_status`) is the row of that subagent, under the session
+that made it; it leaves the session's own status alone. The first summary
+titles the row unless `--title` does. With the hooks installed, SubagentStart
+makes the row, labelled with Claude Code's agent id and titled with the Agent
+tool's description, and tells the subagent to report with `--sub` and that
+id. The subagent's tool calls show as its events, not the session's.
+
+A subagent that reports `--kind waiting --waiting-on user` (or `you`, or a
+name starting with your login) shows under "needs you" with its question as
+the summary. Its pane is its session's, so enter jumps there and `r` types
+the reply there, starting with `[subagent LABEL]` for the session to pass on.
+A subagent's row ends when it reports `--kind done`, at SubagentStop, when its
+session ends, or after an hour without news unless it waits on you.
 
 Issues and PRs need no branch naming. The PR is the first of these that
 answers:
@@ -158,21 +175,22 @@ An agent on someone else's PR counts as a review. An idle agent whose own PR
 waits for reviewers is shown waiting for them. GitHub is only asked about hosts
 `gh` is logged in to, always in the background.
 
-`agents` prints a table. `agents -i` is an inbox that lists agents by what
+`agents` prints a table, with each session's subagents under it, as does the
+`list_agents` tool. `agents -i` is an inbox that lists agents by what
 needs you: needs you, working, done, waiting, with idle and ended agents
-behind tab. Beside the list are the selected agent's issue and PR (checks and
+behind tab. A subagent follows its session in its group, or names it. Beside the list are the selected agent's issue and PR (checks and
 reviews), what it asks for, and its recent events. Press `p` to see its live
 screen instead. These keys act on the selected agent through zellij:
 
 - enter jumps to its pane, across sessions;
-- `r` types a reply into the pane;
+- `r` types a reply into the pane (a subagent's goes to its session's);
 - `a`/`n` answer a permission prompt with Enter or Esc;
 - `x` dismisses the agent until it changes.
 
 `agents -t` is a tree of your GitHub work: issues assigned to you, your PRs
 and review requests, grouped by repository, followed by whatever else agents
-work on. Each row shows the agents on it, and work without an agent is
-flagged. `O` sorts each repository by PR number, issue number, title or PR
+work on. Each row shows the agents on it, not their subagents, and work
+without an agent is flagged. `O` sorts each repository by PR number, issue number, title or PR
 author, and the filter matches authors too. `s` starts a new agent on an item
 in its local worktree, in a new zellij pane. `t` switches between the two
 views, and
