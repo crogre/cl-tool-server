@@ -178,6 +178,13 @@ Run trigger-ci -h for the options."
                      ((string= arg "--no-push") (setf push nil))
                      ((member arg '("-n" "--dry-run") :test #'string=) (setf dry t))
                      (t (trigger-ci-usage)))))
+    (trigger-ci-here :base base :push push :dry dry)
+    (values)))
+
+(defun trigger-ci-here (&key base (push t) dry)
+  "Do trigger-ci's work on the branch checked out in *DEFAULT-PATHNAME-DEFAULTS*,
+reporting on *ERROR-OUTPUT*. Returns how many commits carry a marker."
+  (block trigger-ci
     ;; NIL only when called from a REPL rather than through toolc.
     (let* ((env (or *client-environment* (sb-ext:posix-environ)))
            (branch (progn
@@ -195,7 +202,7 @@ Run trigger-ci -h for the options."
              (marked (marked-commits env (format nil "~A..HEAD" merge-base))))
         (unless marked
           (format *error-output* "no CI-skip marker on ~A (vs ~A); nothing to do~%" branch base)
-          (return-from trigger-ci))
+          (return-from trigger-ci 0))
         (format *error-output* "branch ~A, ~D commit(s) with a CI-skip marker:~%"
                 branch (length marked))
         (loop for (sha subject) in marked
@@ -203,7 +210,7 @@ Run trigger-ci -h for the options."
                          (subseq sha 0 9) subject (strip-markers subject)))
         (when dry
           (format *error-output* "dry run; nothing changed~%")
-          (return-from trigger-ci))
+          (return-from trigger-ci (length marked)))
         (unless (git-out env "diff" "--cached" "--quiet")
           (fail "staged changes present; commit or reset them first"))
         (finish-output *error-output*)
@@ -229,9 +236,10 @@ Run trigger-ci -h for the options."
           (format *error-output* "rewrote: ~A~%" (git-out env "log" "-1" "--format=%h %s"))
           (unless push
             (format *error-output* "--no-push given; force-push with: git push --force-with-lease~%")
-            (return-from trigger-ci))
+            (return-from trigger-ci (length marked)))
           (finish-output *error-output*)
           (unless (zerop (git-run env "push" "--force-with-lease"))
             (fail "git push --force-with-lease failed"))
           (format *error-output* "pushed ~A; CI should start (check with: gh pr checks)~%"
-                  branch))))))
+                  branch)
+          (length marked))))))

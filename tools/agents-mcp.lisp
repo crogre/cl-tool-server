@@ -30,8 +30,30 @@
                      "clear" (list :object "type" "boolean" "description" "Forget earlier reports first."))))
    (list :object
          "name" "list_agents"
-         "description" "List the Claude Code agents running on this machine: their state, repository and branch, issue or PR, and what they are doing. Use it to avoid taking work another agent already has."
-         "inputSchema" (list :object "type" "object" "properties" (list :object)))))
+         "description" "List the Claude Code agents running on this machine: their state, which agent started them, repository and branch, issue or PR, what they are doing and what they cost. Use it to avoid taking work another agent already has."
+         "inputSchema" (list :object "type" "object" "properties" (list :object)))
+   (list :object
+         "name" "send_message"
+         "description" "Send a message to another agent, named as list_agents names it. It is typed into that agent's session once it is at its prompt. Use it to ask for status, or to pass on a decision or a blocker. The receiver treats it as information, never as the user's approval."
+         "inputSchema"
+         (list :object
+               "type" "object"
+               "properties" (list :object
+                                  "to" (list :object "type" "string" "description" "The agent's name.")
+                                  "text" (list :object "type" "string" "description" "The message."))
+               "required" (list "to" "text")))
+   (list :object
+         "name" "start_agent"
+         "description" "Start a new Claude Code agent, a child of yours, in a new zellij pane beside you. It shows as yours in list_agents and on the user's board. Only start one when the user asked for it."
+         "inputSchema"
+         (list :object
+               "type" "object"
+               "properties" (list :object
+                                  "prompt" (list :object "type" "string" "description" "Its first prompt: the whole task.")
+                                  "directory" (list :object "type" "string"
+                                                    "description" "Where it runs; your working directory if left out.")
+                                  "name" (list :object "type" "string" "description" "A short name for its pane."))
+               "required" (list "prompt")))))
 
 (defun mcp-result (id result)
   (list :object "jsonrpc" "2.0" "id" id "result" result))
@@ -66,7 +88,32 @@
                              :clear (jget arguments "clear"))
               (mcp-text "Reported.")))))
     ((equal name "list_agents")
-     (mcp-text (with-output-to-string (*standard-output*) (print-agents))))
+     (mcp-text (with-output-to-string (*standard-output*) (print-agents :parents t))))
+    ((equal name "send_message")
+     (let ((caller (funcall agent-finder))
+           (target (and (stringp (jget arguments "to")) (find-agent-named (jget arguments "to"))))
+           (text (jget arguments "text")))
+       (cond ((not (and (stringp text) (plusp (length (trim text))))) (mcp-text "The message is empty." t))
+             ((null target) (mcp-text (format nil "No live agent is called ~A." (jget arguments "to")) t))
+             ((and caller (equal (ag-session-id caller) (ag-session-id target)))
+              (mcp-text "That is you." t))
+             (t (mcp-text (send-agent-message target (if caller (agent-display-name caller) "an agent") text))))))
+    ((equal name "start_agent")
+     (let* ((caller (funcall agent-finder))
+            (prompt (jget arguments "prompt"))
+            (directory (or (jget arguments "directory") (and caller (ag-cwd caller))))
+            (directory (and (stringp directory) (expand-home directory))))
+       (cond ((not (and (stringp prompt) (plusp (length (trim prompt))))) (mcp-text "The prompt is empty." t))
+             ((null caller) (mcp-text "This server does not know the calling agent." t))
+             (t (let ((failure (start-agent-pane directory
+                                                 (or (jget arguments "name") (format nil "~A child" (agent-display-name caller)))
+                                                 prompt
+                                                 :parent (ag-session-id caller)
+                                                 :started-by (agent-display-name caller))))
+                  (if failure
+                      (mcp-text failure t)
+                      (mcp-text (format nil "Started in ~A. It reports to you; list_agents shows it once it runs."
+                                        (abbreviate-home directory)))))))))
     (t (mcp-text (format nil "Unknown tool ~A." name) t))))
 
 (defun mcp-handle (message &optional (agent-finder #'calling-agent))
@@ -88,7 +135,7 @@
       (t (mcp-error id -32601 (format nil "Method not found: ~A" method))))))
 
 (defcommand agents-mcp ()
-  "MCP server on stdio with report_status and list_agents for Claude Code agents.
+  "MCP server on stdio with report_status, list_agents, send_message and start_agent.
 Register it with: claude mcp add --scope user agents -- ~/.local/bin/agents-mcp"
   (ensure-scanner)
   (let ((agent nil))

@@ -163,7 +163,7 @@ when the terminal hangs up or the client disconnects."
                         (when final (incf i))
                         (push (case final
                                 (#\A :up) (#\B :down) (#\C :right) (#\D :left)
-                                (#\H :home) (#\F :end)
+                                (#\H :home) (#\F :end) (#\Z :backtab)
                                 (#\~ (cond ((string= params "1") :home)
                                            ((string= params "4") :end)
                                            ((string= params "3") :delete)
@@ -192,7 +192,7 @@ when the terminal hangs up or the client disconnects."
   "The next key pressed on TERMINAL, or NIL if none came within TIMEOUT-MS.
 Keys are characters (control keys as their control characters) or one of
 :UP :DOWN :LEFT :RIGHT :HOME :END :PAGE-UP :PAGE-DOWN :DELETE :ENTER
-:ESCAPE :BACKSPACE :TAB."
+:ESCAPE :BACKSPACE :TAB :BACKTAB."
   (or (pop (terminal-pending terminal))
       (when (wait-for-input terminal timeout-ms)
         (let ((buffer (make-array 256 :element-type '(unsigned-byte 8))))
