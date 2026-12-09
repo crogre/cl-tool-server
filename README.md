@@ -29,6 +29,14 @@ Each step checks what is already there, so rerunning it is safe. Use
 to choose another key, and `--restart` to replace a server that's already
 running, for example after a protocol change.
 
+The service restarts the server whenever it exits, so a change that breaks
+loading leaves it retrying every 10 seconds until the source loads again; its
+log is `~/Library/Logs/tool-server.log`. When a change needs a fresh image,
+`bin/restart` rebuilds the client and restarts the server, through launchd or
+systemd when it runs as a service. It cuts off connected clients, where
+`toolc shutdown` waits for them, and under the service, nothing new starts
+until they're done.
+
 ## Quick start
 
 ```sh

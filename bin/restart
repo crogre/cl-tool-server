@@ -1,0 +1,30 @@
+#!/bin/sh
+# Rebuild the client and restart the tool server, e.g. after a change that a
+# reload cannot take (a protocol bump, a broken image, a hung lock). Uses the
+# service manager when bin/install --service set one up; clients that are
+# connected are cut off.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+toolc="$root/bin/toolc"
+log_dir="$HOME/Library/Logs"; [ "$(uname -s)" = Darwin ] || log_dir="${XDG_STATE_HOME:-$HOME/.local/state}"
+log="$log_dir/tool-server.log"
+job="gui/$(id -u)/local.tool-server"
+
+(cd "$root" && make -s bin/toolc)
+if [ "$(uname -s)" = Darwin ] && launchctl print "$job" >/dev/null 2>&1; then
+  launchctl kickstart -k "$job"
+elif [ "$(uname -s)" != Darwin ] && systemctl --user -q is-enabled tool-server.service 2>/dev/null; then
+  systemctl --user restart tool-server.service
+else
+  pkill -f "tool-server:serve" || true
+  for _ in $(seq 1 20); do pgrep -f "tool-server:serve" >/dev/null || break; sleep 0.5; done
+  mkdir -p "$log_dir"
+  (cd "$root" && exec nohup bin/tool-server --detach) </dev/null >>"$log" 2>&1 &
+fi
+for _ in $(seq 1 120); do "$toolc" help >/dev/null 2>&1 && break; sleep 0.5; done
+if ! "$toolc" help >/dev/null 2>&1; then
+  echo "restart: the server does not answer; the end of $log:" >&2
+  tail -n 30 "$log" >&2
+  exit 1
+fi
+echo "tool server restarted"

@@ -137,6 +137,12 @@ if [ "$service" = yes ]; then
 </plist>
 EOF
       launchctl bootout "gui/$(id -u)/local.tool-server" 2>/dev/null || true
+      # A server started by hand holds the socket, and the job would exit and
+      # be relaunched every 10 s until it let go.
+      if server_answers; then
+        "$toolc" shutdown >/dev/null 2>&1 || true
+        for _ in $(seq 1 20); do server_answers || break; sleep 0.5; done
+      fi
       launchctl bootstrap "gui/$(id -u)" "$plist" || die "launchctl could not load $plist"
       ok "the server starts at login (launchd: $plist)"
       ;;
