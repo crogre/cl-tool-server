@@ -458,6 +458,31 @@ continue from. Called without the lock: only file reads."
 or waiting state from GitHub data. Called once per scan, in order, without
 the lock, after the local steps. They must not wait on the network.")
 
+(defun same-forge-key-p (a b)
+  (and a b (equal (forge-key a) (forge-key b))))
+
+(defun agent-pr-forge (agent)
+  "The forge of AGENT's PR: its own, unless the session linked that PR number
+only in another repository on the same host, as when an agent started in one
+checkout works on a PR elsewhere."
+  (let ((forge (ag-forge agent)) (number (ag-pr agent)))
+    (or (and forge number (not (eq (ag-pr-source agent) :branch))
+             (let ((links (remove number (ag-session-prs agent) :key #'cdr :test-not #'eql)))
+               (and links (notany (lambda (link) (forge-repository-p forge (car link))) links)
+                    (let* ((repository (car (first links)))
+                           (slash (position #\/ repository)))
+                      (and slash (list (first forge) (subseq repository 0 slash)
+                                       (subseq repository (1+ slash))))))))
+        forge)))
+
+(defun agent-pr-text (agent)
+  "\"PR #N\", naming the repository when it is not the agent's own."
+  (let ((forge (agent-pr-forge agent)))
+    (and (ag-pr agent)
+         (if (same-forge-key-p forge (ag-forge agent))
+             (format nil "PR #~D" (ag-pr agent))
+             (format nil "PR ~A/~A#~D" (second forge) (third forge) (ag-pr agent))))))
+
 (defun forge-repository-p (forge repository)
   "Whether REPOSITORY, an OWNER/NAME or NIL for unknown, may be FORGE's."
   (or (null repository) (null forge)
@@ -768,11 +793,45 @@ branch (git config branch.<name>.issue). --clear forgets earlier reports."
 (defun agent-where (agent)
   (format nil "~A~@[ ~A~]" (repo-name agent) (ag-branch agent)))
 
+;;; Agents in git-worktree-status. Each live agent shows on one worktree: the
+;;; one with its PR checked out, else its branch, else the one it runs in, so
+;;; an agent started in the main checkout shows on the PR it works on.
+
+(defun worktree-pr-number (wt)
+  (let ((pr (and (wt-forge wt) (wt-branch wt)
+                 (cache-get *pull-requests* (pr-key (wt-forge wt) (wt-branch wt))))))
+    (and pr (pr-number pr))))
+
+(defun agent-worktree (agent worktrees)
+  (flet ((find-on-forge (forge test)
+           (find-if (lambda (wt) (and (same-forge-key-p (wt-forge wt) forge) (funcall test wt)))
+                    worktrees)))
+    (or (and (ag-pr agent) (find-on-forge (agent-pr-forge agent)
+                                          (lambda (wt) (eql (worktree-pr-number wt) (ag-pr agent)))))
+        (and (ag-branch agent) (find-on-forge (ag-forge agent)
+                                              (lambda (wt) (equal (wt-branch wt) (ag-branch agent)))))
+        (and (ag-repo agent) (find (ag-repo agent) worktrees :key #'wt-path :test #'equal)))))
+
+(defun assign-worktree-agents (worktrees)
+  "Set the AGENTS of each of WORKTREES to the live agents on it, most urgent first."
+  (ensure-scanner)
+  (dolist (wt worktrees) (setf (wt-agents wt) '()))
+  (dolist (agent (reverse (remove :gone (sorted-agents) :key #'ag-state)))
+    (let ((wt (agent-worktree agent worktrees)))
+      (when wt (push agent (wt-agents wt))))))
+
+(defun worktree-agents-cell (agents)
+  "The most urgent of AGENTS, by state and title, and how many more there are."
+  (if agents
+      (format nil "~A ~A~[~:; +~:*~D~]" (state-symbol (ag-state (first agents)))
+              (one-line (agent-label (first agents)) 40) (1- (length agents)))
+      ""))
+
 (defun agent-work (agent)
   (string-right-trim " "
-   (format nil "~@[~A ~]~@[#~D ~]~@[PR #~D~]"
+   (format nil "~@[~A ~]~@[#~D ~]~@[~A~]"
            (and (member (ag-work-kind agent) '(:review :investigate)) (string-downcase (ag-work-kind agent)))
-           (ag-issue agent) (ag-pr agent))))
+           (ag-issue agent) (agent-pr-text agent))))
 
 (defun agent-label (agent)
   "What a person would call AGENT: its session title, else what it does."

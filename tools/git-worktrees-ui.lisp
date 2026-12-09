@@ -3,15 +3,16 @@
 ;;; git-worktree-status -i: browse worktrees on the client's terminal.
 ;;;
 ;;; Rows show at once with whatever the caches hold, and a loader thread fills
-;;; in what has changed. Each column has a number key (1-4) that walks it
+;;; in what has changed. Each column has a number key (1-5) that walks it
 ;;; through: picked for filtering (◆), sorted ascending (▲), descending (▼),
 ;;; off. The PR column takes two more steps that sort by state, then number
-;;; (▲▲ ▼▼). One column filters and one sorts at a time; / filters the picked
-;;; column as you type. Deletes run in a worker thread, so the list stays live
-;;; while they do.
+;;; (▲▲ ▼▼); the Agent column sorts by state, most urgent first. One column
+;;; filters and one sorts at a time; / filters the picked column as you type.
+;;; Deletes run in a worker thread, so the list stays live while they do.
+;;; a jumps to the zellij pane of an agent on the worktree.
 
-(defparameter *headers* '("Path" "Branch" "PR" "Age"))
-(defparameter *path-max-width* 70)
+(defparameter *headers* '("Path" "Branch" "PR" "Age" "Agent"))
+(defparameter *max-widths* '((0 . 70) (4 . 40)) "Widest the path and agent columns get.")
 (defparameter *spinner* "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 
 (defparameter *help*
@@ -22,7 +23,10 @@
     "enter           print the worktree and leave, e.g. cd \"$(git-worktree-status -i)\""
     "d               force-remove the marked worktrees, or the one under the cursor,"
     "                with their Bazel output bases, in the background (· queued, ! failed)"
-    "1 2 3 4         cycle the column: pick for filtering ◆, sort ▲, sort ▼, off"
+    "c               trigger CI: drop [skip ci] from the branch's commits and force-push,"
+    "                in the background (↑ on the row); leaving lets it finish"
+    "a               jump to the zellij pane of the worktree's agent; again for the next one"
+    "1 2 3 4 5       cycle the column: pick for filtering ◆, sort ▲, sort ▼, off"
     "                (the PR column also sorts by state, then number: ▲▲ ▼▼)"
     "/               filter the picked column as you type; enter keeps it, esc drops it"
     "r  R            reload;  R also rescans every worktree and re-asks GitHub"
@@ -42,7 +46,7 @@
   (cursor-path nil)
   (top 0)
   (marked '())
-  (columns (vector nil nil nil :asc))
+  (columns (vector nil nil nil :asc nil))
   (filter "")
   (editing nil)            ; filter to restore if the prompt is cancelled, while it is open
   (message nil)            ; shown in the status bar until the next key
@@ -56,6 +60,10 @@
   (closed nil)             ; set when the UI is gone; the loader stops scanning
   (deletion (make-deletion))
   (quitting nil)           ; left, but waiting for deletes to finish
+  (jumped nil)             ; (PATH . SESSION-ID) of the agent a last jumped to
+  (ci-lock (sb-thread:make-mutex :name "worktree ui trigger-ci"))
+  (ci-running '())         ; (PATH . BRANCH) of each trigger-ci run, under CI-LOCK
+  (ci-reports '())         ; how finished runs went, oldest first, under CI-LOCK
   (last-screen nil))
 
 (defrecord (deletion (:conc-name del-))
@@ -189,11 +197,13 @@ thread only reads this, under LOCK, and draws it."
     (case column
       ((0 1) (string-downcase (nth column cells)))
       (2 (pr-sort-value (third cells) (member state '(:state-asc :state-desc))))
-      (3 (wt-age wt)))))
+      (3 (wt-age wt))
+      (4 (and (wt-agents wt) (state-rank (ag-state (first (wt-agents wt)))))))))
 
 (defun ui-view (ui)
   "The (WT . CELLS) entries to show: filtered by the picked column, sorted by
 the sorted one, newest commit first when none is."
+  (assign-worktree-agents (ui-worktrees ui))
   (let* ((entries (mapcar (lambda (wt) (cons wt (row-cells wt))) (ui-worktrees ui)))
          (pick (column-in-state ui '(:pick)))
          (needle (string-downcase (ui-filter ui)))
@@ -247,6 +257,9 @@ the sorted one, newest commit first when none is."
                  (progress-bar (del-done d) (del-total d) 16)
                  (min (del-total d) (1+ (del-done d))) (del-total d)
                  (and (del-current d) (abbreviate-home (del-current d))))))
+      ((ui-ci-running ui)
+       (format nil "trigger-ci ~C ~{~A~^, ~}" (spinner)
+               (sb-thread:with-mutex ((ui-ci-lock ui)) (mapcar #'cdr (ui-ci-running ui)))))
       ((ui-loading ui)
        (format nil "Loading ~C [~A] ~D/~D~@[  ·  ~A~]" (spinner)
                (progress-bar (counter-value (ui-scan-done ui)) (ui-scan-total ui) 16)
@@ -261,7 +274,7 @@ the sorted one, newest commit first when none is."
              (format out "~A  ~D/~D shown  " filter-note (length view) (length (ui-worktrees ui))))
            (when (plusp marked)
              (format out "~D marked~:[~; (~D hidden)~]  " marked (plusp hidden) hidden))
-           (write-string "j/k move  space mark  enter choose  d delete  1-4 column  / filter  ? help  q quit"
+           (write-string "j/k move  space mark  enter choose  a agent  c CI  d delete  1-5 column  / filter  ? help  q quit"
                          out)))))))
 
 (defun list-rows (terminal)
@@ -288,7 +301,7 @@ the sorted one, newest commit first when none is."
                                                         ""))))
                      (widths (loop for header in headers
                                    for i from 0
-                                   collect (min (if (= i 0) *path-max-width* most-positive-fixnum)
+                                   collect (min (or (cdr (assoc i *max-widths*)) most-positive-fixnum)
                                                 (reduce #'max view
                                                         :key (lambda (entry)
                                                                (display-width (nth i (cdr entry))))
@@ -310,7 +323,9 @@ the sorted one, newest commit first when none is."
                             for state = (delete-state ui (wt-path wt))
                             do (line (format nil "~:[ ~;▶~]~A  ~A" (= index cursor)
                                              (case state
-                                               ((nil) (if marked "*" " "))
+                                               ((nil) (cond ((ci-running-p ui (wt-path wt)) "↑")
+                                                            (marked "*")
+                                                            (t " ")))
                                                (:queued "·")
                                                (:removing (spinner))
                                                (t "!"))
@@ -416,12 +431,22 @@ failed, and how many output bases went."
 (defun ui-wait-for (ui function busy)
   "Call FUNCTION in a thread, keeping the screen alive with BUSY in the status bar."
   (setf (ui-busy ui) busy)
-  (let ((thread (sb-thread:make-thread function :name "worktree ui work")))
+  (let ((thread (make-command-thread function :name "worktree ui work")))
     (loop while (sb-thread:thread-alive-p thread)
           do (ui-render ui (ui-view ui))
              (read-key (ui-terminal ui) 80))
     (setf (ui-busy ui) nil)
     (sb-thread:join-thread thread :default nil)))
+
+(defun ui-confirm (ui question)
+  "Ask QUESTION in the status bar; whether y was the answer. Keeps drawing, so
+running deletes finish while it is open."
+  (setf (ui-message ui) question)
+  (let ((key (loop (ui-render ui (ui-view ui))
+                   (let ((key (read-key (ui-terminal ui) 80)))
+                     (when key (return key))))))
+    (setf (ui-message ui) nil)
+    (member key '(#\y #\Y))))
 
 (defun main-worktree-p (wt)
   "Whether WT is its repository's main worktree, which git never removes."
@@ -480,12 +505,15 @@ UI thread draws it."
                                        :test #'string=)))
 
 (defun ui-take-report (ui)
-  (let ((report (with-deletion (d ui) (shiftf (del-report d) nil))))
-    (when report
-      (setf (ui-message ui) report))))
+  (let ((reports (remove nil (cons (with-deletion (d ui) (shiftf (del-report d) nil))
+                                   (sb-thread:with-mutex ((ui-ci-lock ui))
+                                     (shiftf (ui-ci-reports ui) '()))))))
+    (when reports
+      (setf (ui-message ui) (format nil "~{~A~^; ~}" reports)))))
 
 (defun ui-delete (ui view)
-  (let* ((deletable (lambda (wt) (not (or (main-worktree-p wt) (pending-p ui (wt-path wt))))))
+  (let* ((deletable (lambda (wt) (not (or (main-worktree-p wt) (pending-p ui (wt-path wt))
+                                         (ci-running-p ui (wt-path wt))))))
          (marked-visible (remove-if-not (lambda (wt) (member (wt-path wt) (ui-marked ui)
                                                             :test #'string=))
                                         (mapcar #'car view)))
@@ -515,22 +543,102 @@ UI thread draws it."
                                                               :directory (wt-path wt))))))
                                       targets))
                               (format nil "Checking ~D worktree(s)..." (length targets))))))
-         (setf (ui-message ui)
-               (format nil "Force-remove ~D worktree(s)~:[~*~; (~D dirty)~]~@[ and keep ~D marked but filtered out~]? (y/n)"
-                       (length targets) (plusp dirty) dirty
-                       (let ((hidden (count-if-not
-                                      (lambda (path)
-                                        (find path view :key (lambda (entry) (wt-path (car entry)))
-                                                        :test #'string=))
-                                      (ui-marked ui))))
-                         (and marked (plusp hidden) hidden))))
-         ;; Keep drawing: running deletes finish while the question is open.
-         (let ((key (loop (ui-render ui (ui-view ui))
-                          (let ((key (read-key (ui-terminal ui) 80)))
-                            (when key (return key))))))
-           (setf (ui-message ui) nil)
-           (when (member key '(#\y #\Y))
-             (ui-queue-deletes ui targets))))))))
+         (when (ui-confirm
+                ui
+                (format nil "Force-remove ~D worktree(s)~:[~*~; (~D dirty)~]~@[ and keep ~D marked but filtered out~]? (y/n)"
+                        (length targets) (plusp dirty) dirty
+                        (let ((hidden (count-if-not
+                                       (lambda (path)
+                                         (find path view :key (lambda (entry) (wt-path (car entry)))
+                                                         :test #'string=))
+                                       (ui-marked ui))))
+                          (and marked (plusp hidden) hidden))))
+           (ui-queue-deletes ui targets)))))))
+
+;;; Agents
+
+(declaim (ftype function jump-to-agent agent-label state-rank))
+
+(defun ui-jump-to-agent (ui view)
+  "Focus the zellij pane of the most urgent agent on the worktree under the
+cursor; pressed again on the same worktree, the next agent's."
+  (let* ((wt (car (nth (ui-cursor ui view) view)))
+         (agents (and wt (wt-agents wt))))
+    (if (null agents)
+        (setf (ui-message ui) "No agent works on this worktree")
+        (let* ((last (ui-jumped ui))
+               (agent (or (and (equal (car last) (wt-path wt))
+                               (second (member (cdr last) agents :key #'ag-session-id :test #'equal)))
+                          (first agents)))
+               (failure (jump-to-agent agent)))
+          (setf (ui-jumped ui) (cons (wt-path wt) (ag-session-id agent))
+                (ui-message ui)
+                (or failure
+                    (format nil "~A~:[~*~*~; (~D of ~D, a for the next)~]" (agent-label agent)
+                            (rest agents) (1+ (position agent agents)) (length agents))))))))
+
+;;; Triggering CI
+
+(declaim (ftype function trigger-ci-here))
+
+(defun trigger-ci-in (wt &rest options)
+  "Run trigger-ci with OPTIONS on WT's branch. Returns how many commits carry
+a marker, or NIL if it failed, and its last line of output; after a failure,
+with the line before, which is usually git's reason."
+  (let* ((log (make-string-output-stream))
+         (marked (let ((*default-pathname-defaults*
+                         (uiop:parse-native-namestring (wt-path wt) :ensure-directory t))
+                       (*error-output* log))
+                   (handler-case (apply #'trigger-ci-here options)
+                     (error (condition) (format log "~A~%" condition) nil))))
+         (lines (remove "" (lines (get-output-stream-string log)) :test #'string=)))
+    (values marked (format nil "~A~:[~;: ~A~]" (car (last lines))
+                           (and (null marked) (rest lines)) (car (last lines 2))))))
+
+(defun ci-running-p (ui path)
+  (sb-thread:with-mutex ((ui-ci-lock ui))
+    (assoc path (ui-ci-running ui) :test #'string=)))
+
+(defun ui-start-trigger-ci (ui wt)
+  "Run trigger-ci on WT's branch in a thread; its report shows when it ends,
+or goes to the server log if the UI is gone by then."
+  (let ((path (wt-path wt)) (branch (wt-branch wt)))
+    (sb-thread:with-mutex ((ui-ci-lock ui))
+      (push (cons path branch) (ui-ci-running ui)))
+    (make-command-thread
+     (lambda ()
+       (multiple-value-bind (done line) (trigger-ci-in wt)
+         (when done
+           ;; The commit changed; rescan the row.
+           (ignore-errors (apply-scan wt (scan-worktree path nil) (unix-now))))
+         (let ((report (format nil "trigger-ci ~A: ~A" branch line)))
+           (when (ui-closed ui)
+             (log-message "git-worktree-status: ~A" report))
+           (sb-thread:with-mutex ((ui-ci-lock ui))
+             (setf (ui-ci-running ui) (remove path (ui-ci-running ui) :key #'car :test #'string=)
+                   (ui-ci-reports ui) (append (ui-ci-reports ui) (list report)))))))
+     :name "worktree ui trigger-ci")))
+
+(defun ui-trigger-ci (ui view)
+  "Ask, then drop the CI-skip markers from the branch of the worktree under the
+cursor and force-push it in the background."
+  (let ((wt (car (nth (ui-cursor ui view) view))))
+    (cond ((null wt))
+          ((pending-p ui (wt-path wt)) (setf (ui-message ui) "That worktree is being removed"))
+          ((ci-running-p ui (wt-path wt)) (setf (ui-message ui) "trigger-ci is already running there"))
+          ((null (wt-branch wt)) (setf (ui-message ui) "Detached HEAD; nothing to push"))
+          (t
+           (destructuring-bind (marked . line)
+               (ui-wait-for ui (lambda ()
+                                 (multiple-value-bind (marked line) (trigger-ci-in wt :dry t)
+                                   (cons marked line)))
+                            "Looking for CI-skip markers...")
+             (cond ((null marked) (setf (ui-message ui) (format nil "trigger-ci: ~A" line)))
+                   ((zerop marked)
+                    (setf (ui-message ui) (format nil "No CI-skip marker on ~A" (wt-branch wt))))
+                   ((ui-confirm ui (format nil "Drop the CI-skip marker from ~D commit(s) of ~A and force-push? (y/n)"
+                                           marked (wt-branch wt)))
+                    (ui-start-trigger-ci ui wt))))))))
 
 ;;; Keys
 
@@ -587,7 +695,9 @@ place on screen until an end stops the list; return where the cursor goes."
                  (progn (setf (ui-chosen ui) path)
                         (return-from ui-key t))))))
         (#\d (ui-delete ui view))
-        ((#\1 #\2 #\3 #\4) (cycle-column ui (- (char-code key) (char-code #\1))))
+        (#\a (ui-jump-to-agent ui view))
+        (#\c (ui-trigger-ci ui view))
+        ((#\1 #\2 #\3 #\4 #\5) (cycle-column ui (- (char-code key) (char-code #\1))))
         (#\/
          (unless (column-in-state ui '(:pick))
            (cycle-column ui 0))
@@ -613,7 +723,7 @@ place on screen until an end stops the list; return where the cursor goes."
       (ui-render ui view)
       ;; The timeout doubles as the wakeup that shows a delete finishing.
       (let ((key (read-key (ui-terminal ui)
-                           (if (or (ui-loading ui) (plusp (ui-deleting ui))) 80 500))))
+                           (if (or (ui-loading ui) (plusp (ui-deleting ui)) (ui-ci-running ui)) 80 500))))
         (cond ((null key))
               ((ui-quitting ui)
                (when (member key '(#\q :escape #.(code-char 3)))

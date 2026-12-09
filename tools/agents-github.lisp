@@ -239,11 +239,14 @@ work items of HOSTS. Anything already being fetched is skipped."
              (setf (ag-pr agent) (pr-number mapped) (ag-pr-source agent) :branch))
             ((eq (ag-pr-source agent) :branch)  ; left that branch
              (setf (ag-pr agent) nil (ag-pr-source agent) nil))))
-    (let ((pr (pr-details forge (ag-pr agent)))
-          (viewer (viewer-login forge)))
+    (let* ((pr-forge (agent-pr-forge agent))
+           (pr (pr-details pr-forge (ag-pr agent)))
+           (viewer (viewer-login forge)))
       (when pr
-        ;; Issue: the PR's "Fixes #N" beats GitHub's linked branches.
-        (unless (member (ag-issue-source agent) '(:reported :branch))
+        ;; Issue: the PR's "Fixes #N" beats GitHub's linked branches. Issues
+        ;; are the agent's repository's, so a PR elsewhere names none.
+        (unless (or (member (ag-issue-source agent) '(:reported :branch))
+                    (not (same-forge-key-p pr-forge forge)))
           (let ((closing (car (first (pr-info-closing pr))))
                 (linked (linked-issue forge branch)))
             (cond (closing (setf (ag-issue agent) closing (ag-issue-source agent) :pr))
@@ -262,9 +265,9 @@ work items of HOSTS. Anything already being fetched is skipped."
         (let ((linked (and (not (member (ag-issue-source agent) '(:reported :branch :pr)))
                            (linked-issue forge branch))))
           (when linked (setf (ag-issue agent) linked (ag-issue-source agent) :linked))))
-      (when (and forge (ag-pr agent)
+      (when (and pr-forge (ag-pr agent)
                  (or (null pr) (> (- now (pr-info-fetched pr)) *pr-details-ttl*)))
-        (cons forge (ag-pr agent))))))
+        (cons pr-forge (ag-pr agent))))))
 
 (defparameter *gh-host-ttl* 600 "Seconds before asking gh again whether it knows a host.")
 

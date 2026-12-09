@@ -236,8 +236,8 @@ in a line that FIT-SPANS-TO-WIDTH draws."
                      (t ""))
                    "2")))
       (when (ag-pr agent)
-        (let ((pr (pr-details forge (ag-pr agent))))
-          (add (cons (format nil "PR #~D" (ag-pr agent)) "1")
+        (let ((pr (pr-details (agent-pr-forge agent) (ag-pr agent))))
+          (add (cons (agent-pr-text agent) "1")
                (cons (format nil "~@[ ~A~]" (and pr (pr-info-title pr))) nil)
                (cons (case (ag-pr-source agent)
                        (:session "  (linked in the session)") (:prompt "  (from the first prompt)")
@@ -399,6 +399,10 @@ checked out where. The board shows what it last read meanwhile."
                   (remove nil (mapcar (lambda (agent) (first (ag-forge agent))) (bd-agents board))))
    :test #'equal))
 
+(defun agent-on-pr-p (agent forge number)
+  "Whether AGENT works on PR NUMBER of FORGE."
+  (and (eql (ag-pr agent) number) (same-forge-key-p (agent-pr-forge agent) forge)))
+
 (defun same-forge-p (agent forge)
   (and (ag-forge agent) forge (equal (forge-key (ag-forge agent)) (forge-key forge))))
 
@@ -415,9 +419,11 @@ checked out where. The board shows what it last read meanwhile."
              (add (key label row)
                (group key label)
                (push row (cdr (gethash key groups))))
-             (agents-on (forge test)
-               (let ((found (remove-if-not (lambda (agent) (and (same-forge-p agent forge)
-                                                                (funcall test agent)))
+             (agents-on (forge test &optional pr)
+               ;; An agent on PR in FORGE counts, though its own repository is another.
+               (let ((found (remove-if-not (lambda (agent)
+                                             (or (and (same-forge-p agent forge) (funcall test agent))
+                                                 (and pr (agent-on-pr-p agent forge pr))))
                                            agents)))
                  (setf claimed (union claimed found))
                  (sorted-agents found))))
@@ -445,7 +451,8 @@ checked out where. The board shows what it last read meanwhile."
                                                        (lambda (agent)
                                                          (or (eql (ag-issue agent) number)
                                                              (member (ag-branch agent) branches :test #'equal)
-                                                             (and pr (eql (ag-pr agent) (pr-info-number pr)))))))))))
+                                                             (and pr (agent-on-pr-p agent forge (pr-info-number pr)))))
+                                                       (and pr (pr-info-number pr))))))))
               (dolist (pr (append (set-difference (work-items-authored items) used-prs)
                                   (work-items-reviewing items)))
                 (let* ((forge (pr-info-forge pr))
@@ -461,13 +468,14 @@ checked out where. The board shows what it last read meanwhile."
                                   :worktree (worktree-for board forge (list (pr-info-head-ref pr)))
                                   :agents (agents-on forge
                                                      (lambda (agent)
-                                                       (or (eql (ag-pr agent) (pr-info-number pr))
-                                                           (equal (ag-branch agent) (pr-info-head-ref pr)))))))))))))
+                                                       (or (agent-on-pr-p agent forge (pr-info-number pr))
+                                                           (equal (ag-branch agent) (pr-info-head-ref pr))))
+                                                     (pr-info-number pr))))))))))
       ;; Agents on no work item of yours: their PR, else their issue, else their
       ;; branch is the item. Agents on the same PR or issue share its row.
       (let ((rows (make-hash-table :test 'equal)))
         (dolist (agent (sorted-agents (set-difference agents claimed)))
-          (let* ((forge (ag-forge agent))
+          (let* ((forge (if (ag-pr agent) (agent-pr-forge agent) (ag-forge agent)))
                  (key (if forge (forge-key forge) (or (ag-repo agent) (ag-cwd agent) "")))
                  (label (if forge (format nil "~A/~A" (second forge) (third forge)) (repo-name agent)))
                  (pr (and forge (ag-pr agent) (pr-details forge (ag-pr agent))))
@@ -778,7 +786,7 @@ checked out where. The board shows what it last read meanwhile."
       (#\g (board-jump board agent nil) nil)
       (#\o (setf (bd-message board)
                  (open-url (cond ((and (not inbox) (eq (first row) :item)) (trow-url (second row)))
-                                 (agent (forge-url (ag-forge agent) :pr (ag-pr agent))))))
+                                 (agent (forge-url (agent-pr-forge agent) :pr (ag-pr agent))))))
        nil)
       (#\i (when agent (setf (bd-message board) (open-url (forge-url (ag-forge agent) :issue (ag-issue agent))))) nil)
       (#\r (cond ((not inbox) nil)

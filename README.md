@@ -66,7 +66,10 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
 ## Tools
 
 - `git-worktree-status [-r|--refresh] [REPOSITORY...]` shows each worktree's
-  path, branch, PR and commit age, newest first, with 💩 marking dirty ones.
+  path, branch, PR and commit age, newest first, with 💩 marking dirty ones,
+  and the Claude Code agent on it: its state, title and how many more there
+  are. An agent shows on the worktree of the PR it works on, else of its
+  branch, else on the one it runs in.
   It works like the Python and Emacs versions. A worktree is rescanned only
   when its index or HEAD ref changes. PRs come from one batched GraphQL call
   per host. Stale PR answers print at once and refresh in the background.
@@ -74,8 +77,10 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   as `git worktree-status`.
 
   `-i` browses the list on your terminal. Use j/k to move, ctrl-f/ctrl-b to
-  page, space to mark, 1–4 to filter or sort by a column, / to filter, d to
-  delete worktrees along with their Bazel output bases, and ? for the rest.
+  page, space to mark, 1–5 to filter or sort by a column, / to filter, a to
+  jump to the zellij pane of the worktree's agent (again for the next one), c
+  to run trigger-ci on its branch (it asks first), d to delete worktrees along
+  with their Bazel output bases, and ? for the rest.
   Deletes run in the background while you keep browsing; leaving waits for
   them, and a second q leaves them to finish in the server. Enter prints the
   chosen path, so a shell function can cd to it:

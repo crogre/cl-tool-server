@@ -38,8 +38,9 @@ PR is believed, since one can appear at any moment. Merged PRs are final.")
   "(FORGE-KEY . BRANCH) -> PR, what GitHub last said about the branch.")
 
 (defrecord (worktree (:conc-name wt-))
-  "PR is the PR cell, NIL until known; SCANNED is set once AGE and DIRTY are."
-  path repo forge branch note age dirty scanned pr)
+  "PR is the PR cell, NIL until known; SCANNED is set once AGE and DIRTY are.
+AGENTS are the live agents on it, most urgent first."
+  path repo forge branch note age dirty scanned pr (agents '()))
 
 (defrecord (repo (:constructor %make-repo))
   dir worktrees default-branch heads)
@@ -452,14 +453,17 @@ nothing is known about it yet."
           (wt-dirty wt) dirty
           (wt-scanned wt) t)))
 
+(declaim (ftype function worktree-agents-cell assign-worktree-agents))
+
 (defun row-cells (wt)
-  "Path, branch, PR and age cells of WT; \"…\" for what is still loading."
+  "Path, branch, PR, age and agent cells of WT; \"…\" for what is still loading."
   (list (abbreviate-home (wt-path wt))
         (format nil "~A~@[ (~A)~]" (or (wt-branch wt) "(detached)") (wt-note wt))
         (or (wt-pr wt) "…")
         (if (wt-scanned wt)
             (format nil "~A~:[~; 💩~]" (if (wt-age wt) (human-age (wt-age wt)) "?") (wt-dirty wt))
-            "…")))
+            "…")
+        (worktree-agents-cell (wt-agents wt))))
 
 (defun newer-p (a b)
   "Whether worktree A has the newer commit; unknown ages sort last."
@@ -490,7 +494,8 @@ nothing is known about it yet."
 (defparameter *usage* "usage: git-worktree-status [-i|--interactive] [-r|--refresh] [REPOSITORY...]")
 
 (defcommand git-worktree-status (&rest args)
-  "Show the worktrees of a repository: path, branch, pull request and commit age.
+  "Show the worktrees of a repository: path, branch, pull request, commit age
+and the Claude Code agents on it.
 usage: git-worktree-status [-i|--interactive] [-r|--refresh] [REPOSITORY...]
 
 REPOSITORY is any checkout of a repository; the default is the current
@@ -534,7 +539,8 @@ for its keys."
               for scan in scans
               do (apply-scan wt scan now))
         (update-pr-cells repos :unknown "")
-        (print-table '("Path" "Branch" "PR" "Age")
+        (assign-worktree-agents worktrees)
+        (print-table '("Path" "Branch" "PR" "Age" "Agent")
                      (mapcar #'row-cells (stable-sort (copy-list worktrees) #'newer-p)))
         (dolist (failure failures)
           (format *error-output* "git-worktree-status: pull requests: ~A~%" failure))))))
