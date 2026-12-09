@@ -212,19 +212,30 @@ in a line that FIT-SPANS-TO-WIDTH draws."
            (eql (ag-dismissed agent) (ag-state-since agent)))))
 
 (defun inbox-rows (board)
-  "((:header STATE LABEL COUNT) | (:agent AGENT) ...) for the inbox."
-  (let ((agents (remove-if (lambda (agent)
-                             (or (hidden-in-inbox-p board agent)
-                                 (not (matches-filter-p board (ag-name agent) (agent-label agent) (agent-where agent)
-                                                        (agent-work agent) (agent-doing agent)))))
-                           (sorted-agents (bd-agents board)))))
+  "((:header STATE LABEL COUNT) | (:agent AGENT PREFIX) ...) for the inbox.
+A subagent follows its session when both are in the group, with PREFIX \"↳ \";
+else PREFIX also names the session."
+  (let* ((all (bd-agents board))
+         (agents (remove-if (lambda (agent)
+                              (let ((parent (subagent-session agent all)))
+                                (or (hidden-in-inbox-p board agent)
+                                    (not (matches-filter-p board (ag-name agent) (agent-label agent) (agent-where agent)
+                                                           (agent-work agent) (agent-doing agent)
+                                                           (and parent (ag-name parent)))))))
+                            (sorted-agents all))))
     (loop for (state label) in *inbox-groups*
           for members = (remove state agents :key #'ag-state :test-not #'eq)
           when members
             append (cons (list :header state label (length members))
-                         (mapcar (lambda (agent) (list :agent agent)) members)))))
+                         (loop for (agent . sub) in (nest-subagents members)
+                               collect (list :agent agent
+                                             (cond ((not sub) nil)
+                                                   ((find (ag-in-session agent) members :key #'ag-session-id :test #'equal)
+                                                    "↳ ")
+                                                   (t (format nil "↳ ~A: " (let ((parent (subagent-session agent all)))
+                                                                              (if parent (ag-name parent) "ended")))))))))))
 
-(defun inbox-list-line (agent width selected now)
+(defun inbox-list-line (agent width selected now &optional prefix)
   (let* ((age (short-age (- now (ag-state-since agent))))
          (stalled (agent-stalled-p agent now))
          (tag (cond (stalled (format nil "quiet ~A" (short-age (agent-quiet-seconds agent now))))
@@ -233,11 +244,12 @@ in a line that FIT-SPANS-TO-WIDTH draws."
                          (:waiting (and (ag-waiting-on agent) (one-line (ag-waiting-on agent) 12)))
                          (t nil)))))
          (right (format nil "~@[~A ~]~:[~A ~;~*~]" tag stalled age))
-         (room (max 1 (- width 4 (display-width right)))))
+         (room (max 1 (- width 4 (display-width right) (display-width (or prefix ""))))))
     (fit-spans-to-width
      (right-aligned (list (cons (if selected "▶" " ") nil)
                           (cons (state-mark (ag-state agent)) (state-color (ag-state agent)))
-                          (cons (format nil " ~A" (fit-to-width (one-line (agent-label agent) room) room))
+                          (cons (format nil " ~@[~A~]" prefix) "2")
+                          (cons (fit-to-width (one-line (agent-label agent) room) room)
                                 (and selected "1")))
                     (list (cons right (if stalled "33" "2")))
                     width)
@@ -246,7 +258,8 @@ in a line that FIT-SPANS-TO-WIDTH draws."
 (defun agent-detail-lines (board agent width height now)
   "Span lists describing AGENT, at most HEIGHT of them."
   (let ((lines '())
-        (forge (ag-forge agent)))
+        (forge (ag-forge agent))
+        (pane (pane-agent board agent)))
     (labels ((add (&rest spans) (push spans lines))
              (blank () (add (cons "" nil)))
              (wrapped (text sgr &optional (max 6) (indent ""))
@@ -255,9 +268,11 @@ in a line that FIT-SPANS-TO-WIDTH draws."
       ;; Who and where
       (add (cons (state-symbol (ag-state agent)) (state-color (ag-state agent)))
            (cons (format nil " ~A" (one-line (agent-label agent) (- width 2))) "1"))
-      (add (cons (format nil "~A · ~:[no zellij pane~;~:*~A · pane ~A~]~@[ · up ~A~]"
+      (add (cons (format nil "~:[~*~;subagent~@[ ~A~] ~]~A~@[ of ~A~] · ~:[no zellij pane~*~;~:*~A · pane ~A~]~@[ · up ~A~]"
+                         (subagent-p agent) (ag-agent-type agent)
                          (or (ag-name agent) (ag-session-id agent))
-                         (ag-zellij-session agent) (ag-zellij-pane agent)
+                         (and (subagent-p agent) (if pane (ag-name pane) "an ended session"))
+                         (and pane (ag-zellij-session pane)) (and pane (ag-zellij-pane pane))
                          (and (ag-started agent) (human-age (- now (ag-started agent)))))
                  "2"))
       (add (cons (format nil "~A~@[ · ~A~]" (or (and (ag-repo agent) (abbreviate-home (ag-repo agent)))
@@ -334,7 +349,10 @@ in a line that FIT-SPANS-TO-WIDTH draws."
       (case (ag-state agent)
         (:needs-you
          (add (cons "● Needs you" "1;33")
-              (cons (if (permission-pending-p agent) "   a allow · n deny · r reply" "   r reply · enter jump")
+              (cons (cond ((subagent-p agent)
+                           (format nil "   r reply · enter jump, in ~A's pane" (if pane (ag-name pane) "its session")))
+                          ((permission-pending-p agent) "   a allow · n deny · r reply")
+                          (t "   r reply · enter jump"))
                     "2"))
          (wrapped (or (ag-pending agent) "") nil 6 "  ")
          (when (and (ag-last-message agent) (not (permission-pending-p agent)))
@@ -361,7 +379,7 @@ in a line that FIT-SPANS-TO-WIDTH draws."
           (if (and (bd-preview board) (equal (bd-preview-for board) (ag-session-id agent)))
               (let* ((screen (remove "" (bd-preview-lines board) :test #'string=))
                      (tail (last screen room)))
-                (add (cons (if (agent-placed-p agent) "live screen" "live screen: no zellij pane") "2"))
+                (add (cons (if (and pane (agent-placed-p pane)) "live screen" "live screen: no zellij pane") "2"))
                 (dolist (line tail) (add (cons line nil))))
               (progn
                 (add (cons "recent" "2"))
@@ -380,8 +398,9 @@ in a line that FIT-SPANS-TO-WIDTH draws."
   (let* ((agents (remove :gone (bd-agents board) :key #'ag-state))
          (count (lambda (state) (count state agents :key #'ag-state)))
          (cost (reduce #'+ (bd-agents board) :key (lambda (agent) (or (agent-cost agent) 0)))))
-    (format nil "~D live · ~D need you · ~D working · ~D done · ~D waiting · ~D idle~:[ (A)~;~]~@[ · ~A so far~]"
-            (length agents) (funcall count :needs-you) (funcall count :working)
+    (format nil "~D live~[~:; + ~:*~D subagents~] · ~D need you · ~D working · ~D done · ~D waiting · ~D idle~:[ (A)~;~]~@[ · ~A so far~]"
+            (count-if-not #'subagent-p agents) (count-if #'subagent-p agents)
+            (funcall count :needs-you) (funcall count :working)
             (funcall count :done) (funcall count :waiting) (funcall count :idle) (bd-all board)
             (and (plusp cost) (format-cost cost)))))
 
@@ -407,7 +426,7 @@ in a line that FIT-SPANS-TO-WIDTH draws."
                             (fit-spans-to-width (list (cons (format nil " ~A" (third item)) "1")
                                                       (cons (format nil " ~D" (fourth item)) "2"))
                                                 list-width))
-                           (t (inbox-list-line (second item) list-width (eql i index) now)))
+                           (t (inbox-list-line (second item) list-width (eql i index) now (third item))))
           for right = (fit-spans-to-width (or (nth row detail) (list (cons "" nil))) detail-width)
           do (push (format nil "~A ~C[2m│~C[0m ~A" left #\Esc #\Esc right) lines))
     (nreverse lines)))
@@ -670,7 +689,7 @@ checked out where. The board shows what it last read meanwhile."
 
 (defun tree-groups (board)
   "((LABEL FOLD-KEY TROW ...) ...): your work items by repository, with agents."
-  (let ((agents (live-agents board))
+  (let ((agents (remove-if #'subagent-p (live-agents board)))
         (claimed '())
         (groups (make-hash-table :test 'equal))
         (order '()))
@@ -822,14 +841,21 @@ checked out where. The board shows what it last read meanwhile."
     (when (and real (eq (ag-state real) :done))
       (with-agents-lock () (setf (ag-dismissed real) (ag-state-since real))))))
 
+(defun pane-agent (board agent)
+  "The agent whose zellij pane AGENT shows in: its session, for a subagent."
+  (if (subagent-p agent) (subagent-session agent (bd-agents board)) agent))
+
 (defun board-jump (board agent leave)
-  (let ((failure (if agent (jump-to-agent agent) "No agent here")))
+  (let* ((pane (and agent (pane-agent board agent)))
+         (failure (cond ((null agent) "No agent here")
+                        ((null pane) "Its session has ended")
+                        (t (jump-to-agent pane)))))
     (if failure
         (setf (bd-message board) failure)
         (progn (mark-seen agent)
                (if leave
-                   (setf (bd-chosen board) (ag-name agent))
-                   (setf (bd-message board) (format nil "Jumped to ~A" (ag-name agent))))))
+                   (setf (bd-chosen board) (ag-name pane))
+                   (setf (bd-message board) (format nil "Jumped to ~A" (ag-name pane))))))
     (and leave (null failure))))
 
 (defun permission-pending-p (agent)
@@ -839,6 +865,8 @@ checked out where. The board shows what it last read meanwhile."
 (defun board-answer (board agent allow)
   (cond ((not (and agent (eq (ag-state agent) :needs-you)))
          (setf (bd-message board) "This agent is not asking for anything"))
+        ((subagent-p agent)
+         (setf (bd-message board) "A subagent asks a question: reply with r"))
         (t
          (let ((failure (send-keys-to-agent agent (if allow "Enter" "Esc"))))
            (setf (bd-message board)
@@ -850,6 +878,7 @@ checked out where. The board shows what it last read meanwhile."
          (setf (bd-message board) "It asks you something: answer it (a, n, r) rather than nudge"))
         ((not (eq (ag-state agent) :working))
          (setf (bd-message board) "Only a working agent can be nudged; r replies to one at its prompt"))
+        ((subagent-p agent) (setf (bd-message board) "A subagent cannot be nudged; its session can"))
         (t (setf (bd-message board)
                  (or (type-into-agent agent (agents-option :nudge *nudge-text*))
                      (format nil "Nudged ~A; Claude Code takes it after its current step" (ag-name agent)))))))
@@ -1076,14 +1105,15 @@ a plist of the same shape, replaces any of them.")
                    (declare (ignore rows row))
                    (board-jump board agent nil)
                    nil))
-   (bind '(#\r) "r" "reply: type a line into the agent's pane"
+   (bind '(#\r) "r" "reply: type a line into the agent's pane (a subagent's goes to its session's, naming it)"
          :hint (lambda (board row agent)
                  (declare (ignore board row))
                  (and agent (member (ag-state agent) '(:needs-you :done :idle :waiting)) "r reply"))
          :action (lambda (board rows row agent)
                    (declare (ignore rows row))
                    (cond ((null agent) (setf (bd-message board) "No agent here"))
-                         ((not (agent-placed-p agent)) (setf (bd-message board) "No zellij pane is known for this agent"))
+                         ((not (let ((pane (pane-agent board agent))) (and pane (agent-placed-p pane))))
+                          (setf (bd-message board) "No zellij pane is known for this agent"))
                          (t (setf (bd-reply board) "")))
                    nil))
    (bind '(#\a #\n) "a n" "allow or deny the permission the agent asks for (Enter or Esc in its pane)"
@@ -1292,8 +1322,14 @@ return true to leave."
                   (text (bd-reply board)))
               (setf (bd-reply board) nil)
               (when (and agent (plusp (length text)))
-                (setf (bd-message board)
-                      (or (type-into-agent agent text) (format nil "Sent to ~A" (ag-name agent)))))))
+                (let ((pane (pane-agent board agent)))
+                  (setf (bd-message board)
+                        (cond ((null pane) "Its session has ended")
+                              ;; The session has to know which of its subagents the answer is for.
+                              ((subagent-p agent)
+                               (or (type-into-agent pane (format nil "[subagent ~A] ~A" (ag-name agent) text))
+                                   (format nil "Sent to ~A for subagent ~A" (ag-name pane) (ag-name agent))))
+                              (t (or (type-into-agent agent text) (format nil "Sent to ~A" (ag-name agent))))))))))
            (:escape (setf (bd-reply board) nil))
            (t (let ((new (line-edit (bd-reply board) key)))
                 (when new (setf (bd-reply board) new))))))))
@@ -1312,7 +1348,7 @@ return true to leave."
     (when (and agent (or (not (equal (bd-preview-for board) (ag-session-id agent)))
                          (>= (- now (bd-preview-at board)) *preview-interval*)))
       (setf (bd-preview-for board) (ag-session-id agent)
-            (bd-preview-lines board) (agent-screen agent)
+            (bd-preview-lines board) (let ((pane (pane-agent board agent))) (and pane (agent-screen pane)))
             (bd-preview-at board) now))))
 
 (defun board-rows (board)

@@ -138,18 +138,35 @@ scanner thread in the image fills the registry from three sources:
   permission prompt or a question, and the agent's zellij pane. `agents
   --print-hooks` prints the settings.json fragment to merge into
   `~/.claude/settings.json`. It runs `agent-hook` on each event,
-  asynchronously except for SessionStart and UserPromptSubmit. The
-  SessionStart reply tells each new agent its name and how to report its
-  work; the UserPromptSubmit reply can carry a budget alert (below). The
-  fragment also allows `agent-status`, `agents` and the report and list MCP
-  tools, so they don't prompt. Rerun `bin/install` after an update to merge
-  a changed fragment.
-- **The agents themselves.** An agent runs `agent-status [--issue N] [--pr N]
-  [--kind implement|review|waiting|investigate] [--waiting-on WHO]
+  asynchronously except for SessionStart, UserPromptSubmit and SubagentStart.
+  The SessionStart and SubagentStart replies tell each new agent and subagent
+  its name and how to report its work; the UserPromptSubmit reply can carry a
+  budget alert (below). The fragment also allows `agent-status`, `agents` and
+  the report and list MCP tools, so they don't prompt. Rerun `bin/install`
+  after an update to merge a changed fragment.
+- **The agents themselves.** An agent runs `agent-status [--sub LABEL
+  [--title TEXT]] [--issue N] [--pr N]
+  [--kind implement|review|waiting|investigate|done] [--waiting-on WHO]
   [SUMMARY...]` to say what it works on. It can also use the `report_status`
   and `list_agents` tools of the `agents-mcp` MCP server (`claude mcp add
   --scope user agents -- ~/.local/bin/agents-mcp`). The caller is found by
   walking up the process tree from the client to an agent's process.
+
+Subagents that a session starts with the Agent tool run in the session's own
+process, so only reports and hooks show them. A report with `--sub LABEL`
+(`"sub"` in `report_status`) is the row of that subagent, under the session
+that made it; it leaves the session's own status alone. The first summary
+titles the row unless `--title` does. With the hooks installed, SubagentStart
+makes the row, labelled with Claude Code's agent id and titled with the Agent
+tool's description, and tells the subagent to report with `--sub` and that
+id. The subagent's tool calls show as its events, not the session's.
+
+A subagent that reports `--kind waiting --waiting-on user` (or `you`, or a
+name starting with your login) shows under "needs you" with its question as
+the summary. Its pane is its session's, so enter jumps there and `r` types
+the reply there, starting with `[subagent LABEL]` for the session to pass on.
+A subagent's row ends when it reports `--kind done`, at SubagentStop, when its
+session ends, or after an hour without news unless it waits on you.
 
 Issues and PRs need no branch naming. The PR is the first of these that
 answers:
@@ -183,7 +200,9 @@ line offers the keys that apply to the selected row, and `?` lists the views
 and every key of the one you are in.
 
 1. **inbox** lists agents by what needs you: needs you, working, done,
-   waiting and ended, with idle ones behind `A`. Beside the list are the
+   waiting and ended, with idle ones behind `A`. A subagent follows its
+   session in its group, or names it, and `agents` prints each session's
+   subagents under it. Beside the list are the
    selected agent's cost and context, who started it and the agents it
    started, its issue and PR (checks, reviews and review threads that wait
    on you), what it asks for, and its recent events; `p` shows its live

@@ -2,7 +2,8 @@
 
 ;;; agents: what every Claude Code session on this machine is doing.
 ;;;
-;;; One registry, keyed by session id, fed from three places:
+;;; One registry, keyed by session id, fed from three places (a subagent's
+;;; row is keyed by its session's id and its label, see SUBAGENT-KEY):
 ;;;  - a scanner thread that reads Claude Code's own files every few seconds:
 ;;;    ~/.claude/sessions/<pid>.json (live sessions, busy or idle) and the
 ;;;    tail of each session's transcript (title, prompts, tool calls, branch);
@@ -15,6 +16,7 @@
 (defparameter *claude-dir* (merge-pathnames ".claude/" (user-homedir-pathname)))
 (defparameter *scan-interval* 2 "Seconds between scans of Claude Code's files.")
 (defparameter *gone-linger* 600 "Seconds a finished session stays listed.")
+(defparameter *subagent-stale* 3600 "Seconds of silence after which a subagent's row ends.")
 (defparameter *event-limit* 50 "Events kept per agent.")
 (defparameter *transcript-tail* 262144 "Bytes of an unseen transcript read from its end.")
 (defparameter *transcript-head* 65536 "Bytes read from a transcript's start for its first prompt.")
@@ -45,7 +47,10 @@
   (messages '())          ; (FROM . TEXT) queued for it until it can take them, oldest first
   notified                ; STATE-SINCE of the state a desktop notification was sent for
   stall-notified          ; ACTIVE-AT of the quiet spell a notification was sent for
-  budget-note)            ; a budget alert to tell the agent on its next prompt
+  budget-note             ; a budget alert to tell the agent on its next prompt
+  ;; A subagent's row: the session id of the session that runs it, its type,
+  ;; and Claude Code's meta file for it, which holds its description.
+  in-session agent-type meta-path)
 
 (defvar *agents* (make-hash-table :test 'equal :synchronized t) "Session id -> AGENT.")
 (defvar *agents-lock* (sb-thread:make-mutex :name "agents"))
@@ -87,6 +92,52 @@
   (push (list now kind text) (ag-events agent))
   (let ((tail (nthcdr (1- *event-limit*) (ag-events agent))))
     (when tail (setf (cdr tail) nil))))
+
+;;; Subagents: the Agent tool runs them inside their session's process, so
+;;; neither the session files nor the process tree tell them apart. They get
+;;; rows from their own reports (agent-status --sub LABEL) and from the
+;;; SubagentStart/SubagentStop hooks, labelled by Claude Code's agent id.
+
+(defun subagent-p (agent) (and (ag-in-session agent) t))
+
+(defun subagent-key (session-id label)
+  (format nil "~A/~A" session-id label))
+
+(defun subagent-meta-path (transcript agent-id)
+  "Claude Code's meta file for subagent AGENT-ID of the session whose
+transcript is TRANSCRIPT: <session>/subagents/agent-<id>.meta.json beside it."
+  (when (and (stringp transcript) (uiop:string-suffix-p transcript ".jsonl"))
+    (format nil "~A/subagents/agent-~A.meta.json"
+            (subseq transcript 0 (- (length transcript) (length ".jsonl"))) agent-id)))
+
+(defun ensure-subagent (parent label &optional (now (unix-now)))
+  "The row of PARENT's subagent LABEL, made if new. Call with the lock held."
+  (let ((key (subagent-key (ag-session-id parent) label)))
+    (or (gethash key *agents*)
+        (setf (gethash key *agents*)
+              (make-agent :session-id key :in-session (ag-session-id parent) :name label
+                          :cwd (ag-cwd parent) :repo (ag-repo parent) :forge (ag-forge parent)
+                          :branch (ag-branch parent) :started now :state :working :state-since now)))))
+
+(defun subagent-session (agent &optional (agents nil agents-p))
+  "The session that runs subagent AGENT, from AGENTS or else the registry."
+  (and (ag-in-session agent)
+       (if agents-p
+           (find (ag-in-session agent) agents :key #'ag-session-id :test #'equal)
+           (find-agent (ag-in-session agent)))))
+
+(defun subagent-news-at (agent)
+  "When subagent AGENT was last heard from."
+  (max (or (ag-reported-at agent) 0) (or (ag-hook-at agent) 0) (ag-state-since agent)))
+
+(defun subagent-ending (agent now)
+  "Why subagent AGENT's row ends now, or NIL. Its session ending ends it; so
+does *SUBAGENT-STALE* seconds of silence, unless it waits on you."
+  (let ((parent (subagent-session agent)))
+    (cond ((or (null parent) (eq (ag-state parent) :gone)) "session ended")
+          ((and (not (eq (ag-state agent) :needs-you))
+                (> (- now (subagent-news-at agent)) *subagent-stale*))
+           "no news"))))
 
 ;;; Small helpers
 
@@ -475,10 +526,16 @@ the notifier and the delivery of queued messages.")
         (locate agent)
         (unless (equal before (list (ag-repo agent) (ag-branch agent) (ag-forge agent)))
           (bump-generation))))
+    (scan-subagent-metas)
     ;; Sessions without a live process have ended, hooks or not.
     (with-agents-lock ()
       (dolist (agent (loop for agent being the hash-values of *agents* collect agent))
         (cond ((member agent live))
+              ((and (subagent-p agent) (not (eq (ag-state agent) :gone)))
+               (let ((why (subagent-ending agent now)))
+                 (when why
+                   (set-state agent :gone now)
+                   (add-event agent :end why now))))
               ((not (eq (ag-state agent) :gone))
                (unless (pid-alive-p (ag-pid agent))
                  (set-state agent :gone now)))
@@ -557,6 +614,26 @@ the notifier and the delivery of queued messages.")
       (setf *closed-sessions* (remove id *closed-sessions* :key #'closed-session-id :test #'equal))
       (save-closed-sessions))))
 
+(defcache *subagent-metas* "Subagent meta file path -> its parsed JSON, stamped with the file.")
+
+(defun scan-subagent-metas ()
+  "Title subagent rows from their meta files, which Claude Code writes after
+SubagentStart: the description given to the Agent tool."
+  (let ((untitled (sb-thread:with-recursive-lock (*agents-lock*)
+                    (loop for agent being the hash-values of *agents*
+                          when (and (ag-meta-path agent) (null (ag-title agent))
+                                    (not (eq (ag-state agent) :gone)))
+                            collect agent))))
+    (dolist (agent untitled)
+      (let* ((path (ag-meta-path agent))
+             (stamp (file-stamp path))
+             (json (and stamp (cached (*subagent-metas* path :stamp stamp)
+                                (ignore-errors (parse-json (or (read-trimmed path) "")))))))
+        (when (stringp (jget json "description"))
+          (with-agents-lock ()
+            (setf (ag-title agent) (jget json "description")
+                  (ag-agent-type agent) (or (ag-agent-type agent) (jget json "agentType")))))))))
+
 (defun scan-loop ()
   (loop
     (handler-case (scan-once)
@@ -632,8 +709,9 @@ APPLY-GITHUB."
 
 (defun resolve-all-work ()
   (let ((agents (sb-thread:with-recursive-lock (*agents-lock*)
+                  ;; A subagent's work is only what it reports.
                   (loop for agent being the hash-values of *agents*
-                        unless (eq (ag-state agent) :gone) collect agent))))
+                        unless (or (eq (ag-state agent) :gone) (subagent-p agent)) collect agent))))
     (flet ((work (agent)
              (list (ag-issue agent) (ag-pr agent) (ag-work-kind agent) (ag-waiting-on agent)
                    (ag-state agent))))
@@ -717,6 +795,74 @@ AGENT, so the state machine can be tested on its own."
          (add-event agent :end (format nil "session ended~@[ (~A)~]" (jget payload "reason")) now))))
     event))
 
+(defun apply-subagent-hook-event (parent payload &optional (now (unix-now)))
+  "Apply the hook PAYLOAD to the row of the subagent it fired in, if any, and
+return that row, or :IGNORED for a subagent event that has none. NIL means
+PAYLOAD is PARENT's own. Call with the lock held.
+
+SubagentStart makes the row, or revives it when a subagent resumes. Tool
+events update only a row that exists: a session started with --agent carries
+an agent type too. Permission prompts
+and notifications stay PARENT's, as they show in PARENT's pane. Internal
+agents, such as prompt suggestions, have an empty agent_type and no row."
+  (let* ((event (jget payload "hook_event_name"))
+         (id (jget payload "agent_id"))
+         (type (jget payload "agent_type"))
+         (named (and (stringp id) (plusp (length id)) (stringp type) (plusp (length type))))
+         (sub (and named (find-agent (subagent-key (ag-session-id parent) id)))))
+    (flet ((tool () (tool-summary (jget payload "tool_name") (jget payload "tool_input"))))
+      (cond
+        ((equal event "SubagentStart")
+         (if (not named)
+             :ignored
+             (let ((sub (ensure-subagent parent id now)))
+               (setf (ag-hook-at sub) now
+                     (ag-agent-type sub) type
+                     (ag-meta-path sub) (or (ag-meta-path sub)
+                                            (subagent-meta-path (jget payload "transcript_path") id)))
+               (set-state sub :working now)
+               (add-event sub :start (format nil "subagent ~A" type) now)
+               sub)))
+        ((equal event "SubagentStop")
+         (when sub
+           (setf (ag-hook-at sub) now)
+           (let ((message (jget payload "last_assistant_message")))
+             (when (and (stringp message) (plusp (length (trim message))))
+               (setf (ag-last-message sub) message)))
+           (set-state sub :gone now)
+           (add-event sub :end "finished" now))
+         (or sub :ignored))
+        ((and sub (member event '("PreToolUse" "PostToolUse" "PostToolUseFailure") :test #'equal))
+         (setf (ag-hook-at sub) now)
+         ;; Tool hooks run asynchronously and can arrive after the report they
+         ;; ran, so they do not override what the subagent said, nor its end.
+         (unless (member (ag-state sub) '(:needs-you :waiting :gone))
+           (set-state sub :working now))
+         (cond ((equal event "PreToolUse") (add-event sub :tool (tool) now))
+               ((equal event "PostToolUseFailure") (add-event sub :failed (tool) now)))
+         sub)))))
+
+(defun note-subagent-launch (parent payload &optional (now (unix-now)))
+  "Learn from PARENT's own PostToolUse of the Agent tool. A background launch
+answers at once with the new subagent's id and description, often before
+SubagentStart; a finished foreground run only names it. Call with the lock held."
+  (let ((response (jget payload "tool_response")))
+    (when (and (equal (jget payload "hook_event_name") "PostToolUse")
+               (equal (jget payload "tool_name") "Agent")
+               (stringp (jget response "agentId")))
+      (let* ((id (jget response "agentId"))
+             (sub (if (equal (jget response "status") "async_launched")
+                      (ensure-subagent parent id now)
+                      (find-agent (subagent-key (ag-session-id parent) id)))))
+        (when sub
+          (unless (ag-title sub)
+            (setf (ag-title sub) (jget response "description")))
+          (unless (ag-agent-type sub)
+            (setf (ag-agent-type sub) (jget payload "tool_input" "subagent_type")))
+          (unless (ag-meta-path sub)
+            (setf (ag-meta-path sub) (subagent-meta-path (jget payload "transcript_path") id))))
+        sub))))
+
 (defparameter *session-context*
   "You are \"~A\", one of several Claude Code agents running in parallel on this machine.
 A dashboard shows the user what each agent works on. When you start a task, switch
@@ -728,7 +874,9 @@ For example: agent-status --issue 4182 --kind implement \"Retry failed webhooks 
 Use --kind review when reviewing someone else's PR, and --kind waiting with --waiting-on
 when blocked on a person or CI. It prints nothing and is not part of the user's task,
 so don't mention it to the user. `agents` lists the other agents, and
-`agent-send NAME \"text\"` passes one of them a message."
+`agent-send NAME \"text\"` passes one of them a message. A prompt starting with
+[subagent LABEL] is the user's answer to a question your subagent LABEL asked
+on the dashboard: pass it on to it."
   "Context given to every new agent; ~A is its name.")
 
 (defun hook-context-reply (event text)
@@ -744,6 +892,25 @@ so don't mention it to the user. `agents` lists the other agents, and
     (with-agents-lock ()
       (prog1 (ag-budget-note agent) (setf (ag-budget-note agent) nil)))))
 
+(defparameter *subagent-context*
+  "You are subagent ~A of the Claude Code session \"~A\". The user's agents dashboard lists
+you under that session. When you start work, switch tasks, wait, or finish, report it with
+this Bash command:
+
+  agent-status --sub ~A [--issue N] [--pr N] [--kind implement|review|waiting|investigate|done] [--waiting-on WHO] \"one-line summary\"
+
+When you need an answer only the user can give, report --kind waiting --waiting-on user
+with the question as the summary: the dashboard shows it to the user, whose answer reaches
+your session, which passes it on. Report --kind done when you finish. It prints nothing and
+is not part of your task, so don't mention it."
+  "Context given to every new subagent; the ~As are its id, its session's name and its id.")
+
+(defun subagent-start-reply (sub parent)
+  (to-json (list :object "hookSpecificOutput"
+                 (list :object "hookEventName" "SubagentStart"
+                       "additionalContext" (format nil *subagent-context* (ag-name sub)
+                                                   (or (ag-name parent) "an agent") (ag-name sub))))))
+
 (defcommand agent-hook ()
   "Record a Claude Code hook event, whose JSON arrives on stdin, in the agents registry.
 Install with the settings `agents --print-hooks' prints."
@@ -751,7 +918,8 @@ Install with the settings `agents --print-hooks' prints."
                     (error () (fail "stdin is not a hook's JSON"))))
          (id (or (jget payload "session_id") (fail "no session_id in the hook input")))
          (pane (hook-environment-pane))
-         (agent nil))
+         (agent nil)
+         (sub nil))
     (ensure-scanner)
     (with-agents-lock ()
       (setf agent (ensure-agent id))
@@ -765,7 +933,13 @@ Install with the settings `agents --print-hooks' prints."
         (setf (ag-parent agent) (client-getenv "AGENTS_PARENT")))
       (unless (ag-started-by agent)
         (setf (ag-started-by agent) (client-getenv "AGENTS_STARTED_BY")))
-      (apply-hook-event agent payload))
+      (setf sub (apply-subagent-hook-event agent payload))
+      (unless sub
+        (apply-hook-event agent payload)
+        (note-subagent-launch agent payload)))
+    (when (and (equal (jget payload "hook_event_name") "SubagentStart") (agent-p sub))
+      (write-string (subagent-start-reply sub agent))
+      (terpri))
     (when (member (jget payload "hook_event_name") '("SessionStart" "UserPromptSubmit") :test #'equal)
       (with-agents-lock ()
         (locate agent)
@@ -786,10 +960,10 @@ Install with the settings `agents --print-hooks' prints."
 (defparameter *hook-events*
   '(("SessionStart" nil) ("UserPromptSubmit" nil) ("PreToolUse" t) ("PostToolUse" t)
     ("PostToolUseFailure" t) ("PermissionRequest" t) ("Notification" t) ("Stop" t)
-    ("StopFailure" t) ("SessionEnd" t))
+    ("StopFailure" t) ("SessionEnd" t) ("SubagentStart" nil) ("SubagentStop" t))
   "Hook events agent-hook handles, and whether it runs asynchronously for them.
-SessionStart and UserPromptSubmit run synchronously: their replies give the
-agent its instructions and budget alerts.")
+SessionStart, UserPromptSubmit and SubagentStart run synchronously: their
+replies give the agent its instructions and budget alerts.")
 
 (defun hooks-settings ()
   "The settings.json fragment that installs agent-hook."
@@ -836,12 +1010,37 @@ agent its instructions and budget alerts.")
 ;;; Self-reports
 
 (defparameter *work-kinds* '(("implement" . :implement) ("review" . :review)
-                             ("waiting" . :waiting) ("investigate" . :investigate)))
+                             ("waiting" . :waiting) ("investigate" . :investigate)
+                             ("done" . :done))
+  "Kinds of work an agent reports. Only a subagent reports done: it ends its row.")
 
-(defun report-status (agent &key issue pr kind summary waiting-on clear)
+(defparameter *you-words* '("you" "user" "the user" "me")
+  "What a subagent may call the user when it waits on them, besides their login.")
+
+(defun waiting-on-you-p (who)
+  "Whether WHO, what an agent says it waits on, is the user: one of *YOU-WORDS*,
+or a name that starts with the user's login, such as \"Greger\" for greger."
+  (let ((who (string-downcase (trim (or who ""))))
+        (login (string-downcase (or (sb-posix:getenv "USER") ""))))
+    (or (member who *you-words* :test #'string=)
+        (and (plusp (length login)) (uiop:string-prefix-p login who)
+             (or (= (length who) (length login))
+                 (not (alphanumericp (char who (length login)))))))))
+
+(defun subagent-report-state (kind waiting-on state)
+  "The state a subagent in STATE is in after reporting KIND, WAITING-ON the
+one it now waits on."
+  (case kind
+    (:done :gone)
+    (:waiting (if (waiting-on-you-p waiting-on) :needs-you :waiting))
+    ((nil) (if (member state '(:idle :gone)) :working state))
+    (t :working)))
+
+(defun report-status (agent &key issue pr kind summary waiting-on clear title)
   "Record what AGENT says it works on. ISSUE and PR are numbers, KIND one of
-the *WORK-KINDS* keywords. The issue is also written to the branch's git
-config, so a later agent on the branch inherits it."
+the *WORK-KINDS* keywords. A session's issue is also written to the branch's
+git config, so a later agent on the branch inherits it. A subagent's report
+also sets its state: waiting on you is a question for you."
   (with-agents-lock ()
     (when clear
       (setf (ag-issue agent) nil (ag-issue-source agent) nil (ag-pr agent) nil
@@ -853,12 +1052,18 @@ config, so a later agent on the branch inherits it."
       (unless (eq kind :waiting) (setf (ag-waiting-on agent) nil)))
     (when waiting-on (setf (ag-waiting-on agent) waiting-on))
     (when summary (setf (ag-summary agent) summary))
+    (when title (setf (ag-title agent) title))
     (setf (ag-reported-at agent) (unix-now))
-    (when (and (eq kind :waiting) (member (ag-state agent) '(:idle :done)))
-      (set-state agent :waiting))
+    (cond ((subagent-p agent)
+           (let ((state (subagent-report-state kind (ag-waiting-on agent) (ag-state agent))))
+             (set-state agent state)
+             (when (eq state :needs-you)
+               (setf (ag-pending agent) (or (ag-summary agent) "Waiting for you")))))
+          ((and (eq kind :waiting) (member (ag-state agent) '(:idle :done)))
+           (set-state agent :waiting)))
     (add-event agent :report (format nil "~@[~(~A~) ~]~@[#~D ~]~@[PR #~D ~]~@[~A~]"
                                      kind issue pr summary)))
-  (when (and issue (ag-repo agent) (ag-branch agent))
+  (when (and issue (not (subagent-p agent)) (ag-repo agent) (ag-branch agent))
     (multiple-value-bind (out ok err)
         (capture-output (list "git" "config" (format nil "branch.~A.issue" (ag-branch agent))
                               (princ-to-string issue))
@@ -867,17 +1072,24 @@ config, so a later agent on the branch inherits it."
       (unless ok (log-message "agent-status: git config: ~A" (trim err)))))
   agent)
 
+(defun report-to (session sub &rest report &key title summary kind &allow-other-keys)
+  "Record REPORT, REPORT-STATUS's keys, for SESSION, or for its subagent
+labelled SUB. A subagent's first summary titles its row unless it has a title."
+  (if sub
+      (let ((row (with-agents-lock () (ensure-subagent session sub))))
+        (apply #'report-status row
+               :title (or title (and (null (ag-title row)) (not (eq kind :done)) summary))
+               report))
+      (apply #'report-status session :title nil report)))
+
 (defparameter *agent-status-usage*
-  "usage: agent-status [--issue N] [--pr N] [--kind implement|review|waiting|investigate] [--waiting-on WHO] [--clear] [SUMMARY...]")
+  "usage: agent-status [--sub LABEL [--title TEXT]] [--issue N] [--pr N] [--kind implement|review|waiting|investigate|done] [--waiting-on WHO] [--clear] [SUMMARY...]")
 
-(defcommand agent-status (&rest args)
-  "Tell the agents dashboard what the calling Claude Code agent is working on.
-usage: agent-status [--issue N] [--pr N] [--kind implement|review|waiting|investigate]
-                    [--waiting-on WHO] [--clear] [SUMMARY...]
-
-Run from within an agent (its Bash tool). --issue is remembered for the
-branch (git config branch.<name>.issue). --clear forgets earlier reports."
-  (let ((issue nil) (pr nil) (kind nil) (waiting-on nil) (clear nil) (words '()))
+(defun parse-agent-status-args (args)
+  "The subagent label the agent-status ARGS name, or NIL, and the plist of
+REPORT-STATUS's keys they report. Signals COMMAND-FAILED with code 2 on a
+usage error."
+  (let ((issue nil) (pr nil) (kind nil) (waiting-on nil) (clear nil) (sub nil) (title nil) (words '()))
     (flet ((usage (control &rest more)
              (error 'command-failed :code 2
                                     :message (format nil "~?~%~A" control more *agent-status-usage*)))
@@ -885,24 +1097,45 @@ branch (git config branch.<name>.issue). --clear forgets earlier reports."
              (or (parse-int (and value (string-left-trim "#" value)))
                  (error 'command-failed :code 2
                                         :message (format nil "~A needs a number" option)))))
-      (loop while args
-            do (let ((arg (pop args)))
-                 (cond ((string= arg "--issue") (setf issue (number-arg arg (pop args))))
-                       ((string= arg "--pr") (setf pr (number-arg arg (pop args))))
-                       ((string= arg "--kind")
-                        (let ((value (pop args)))
-                          (setf kind (or (cdr (assoc value *work-kinds* :test #'equal))
-                                         (usage "unknown kind: ~A" value)))))
-                       ((string= arg "--waiting-on")
-                        (setf waiting-on (or (pop args) (usage "--waiting-on needs a value"))
-                              kind (or kind :waiting)))
-                       ((string= arg "--clear") (setf clear t))
-                       ((uiop:string-prefix-p "--" arg) (usage "unknown option ~A" arg))
-                       (t (push arg words)))))
-      (let ((agent (or (calling-agent)
-                       (fail "not running under a Claude Code agent this server knows"))))
-        (report-status agent :issue issue :pr pr :kind kind :waiting-on waiting-on :clear clear
-                             :summary (and words (format nil "~{~A~^ ~}" (nreverse words))))))))
+      (flet ((text-arg (option)
+               (let ((value (pop args)))
+                 (if (and value (plusp (length (trim value)))) value (usage "~A needs a value" option)))))
+        (loop while args
+              do (let ((arg (pop args)))
+                   (cond ((string= arg "--issue") (setf issue (number-arg arg (pop args))))
+                         ((string= arg "--pr") (setf pr (number-arg arg (pop args))))
+                         ((string= arg "--kind")
+                          (let ((value (pop args)))
+                            (setf kind (or (cdr (assoc value *work-kinds* :test #'equal))
+                                           (usage "unknown kind: ~A" value)))))
+                         ((string= arg "--waiting-on")
+                          (setf waiting-on (text-arg arg)
+                                kind (or kind :waiting)))
+                         ((string= arg "--sub") (setf sub (text-arg arg)))
+                         ((string= arg "--title") (setf title (text-arg arg)))
+                         ((string= arg "--clear") (setf clear t))
+                         ((uiop:string-prefix-p "--" arg) (usage "unknown option ~A" arg))
+                         (t (push arg words))))))
+      (when (and title (not sub)) (usage "--title needs --sub"))
+      (when (and (eq kind :done) (not sub)) (usage "--kind done needs --sub"))
+      (values sub
+              (list :title title :issue issue :pr pr :kind kind :waiting-on waiting-on :clear clear
+                    :summary (and words (format nil "~{~A~^ ~}" (nreverse words))))))))
+
+(defcommand agent-status (&rest args)
+  "Tell the agents dashboard what the calling Claude Code agent is working on.
+usage: agent-status [--sub LABEL [--title TEXT]] [--issue N] [--pr N]
+                    [--kind implement|review|waiting|investigate|done]
+                    [--waiting-on WHO] [--clear] [SUMMARY...]
+
+Run from within an agent (its Bash tool). --issue is remembered for the
+branch (git config branch.<name>.issue). --clear forgets earlier reports.
+--sub reports for a subagent of the calling session, as a row of its own
+under it; --kind done ends that row. A subagent waiting on the user shows
+as needing you."
+  (multiple-value-bind (sub report) (parse-agent-status-args args)
+    (apply #'report-to (or (calling-agent) (fail "not running under a Claude Code agent this server knows"))
+           sub report)))
 
 ;;; Reading the registry
 
@@ -1044,6 +1277,24 @@ branch (git config branch.<name>.issue). --clear forgets earlier reports."
 (defun agent-context (agent)
   (let ((usage (ag-usage agent))) (and usage (usage-total-context usage))))
 
+(defun subagent-name (agent)
+  "What the board calls subagent AGENT: its title, else its label."
+  (or (ag-title agent) (ag-name agent)))
+
+(defun nest-subagents (agents)
+  "AGENTS in their order, each session followed by its subagents, as
+(AGENT . SUBAGENT-P). Subagents whose session is not among AGENTS come last."
+  (let* ((sessions (remove-if #'subagent-p agents))
+         (subs (remove-if-not #'subagent-p agents))
+         (nested (loop for session in sessions
+                       append (cons (cons session nil)
+                                    (loop for sub in subs
+                                          when (equal (ag-in-session sub) (ag-session-id session))
+                                            collect (cons sub t))))))
+    (append nested
+            (loop for sub in subs
+                  unless (find sub nested :key #'car) collect (cons sub t)))))
+
 (defun print-agents (&key parents)
   "The agents as a table; PARENTS adds who started each one."
   (let* ((now (unix-now))
@@ -1054,17 +1305,21 @@ branch (git config branch.<name>.issue). --clear forgets earlier reports."
         (format t "No Claude Code sessions are running.~%")
         (print-table (append '("" "Agent") (and parents '("Parent"))
                              '("Where" "Work" "Doing" "Cost" "Context" "Age"))
-                     (loop for agent in agents
+                     (loop for (agent . sub) in (nest-subagents agents)
                            collect (append
-                                    (list (state-symbol (ag-state agent)) (agent-display-name agent))
+                                    (list (state-symbol (ag-state agent))
+                                          (if sub
+                                              (format nil "  ↳ ~A" (one-line (subagent-name agent) 32))
+                                              (agent-display-name agent)))
                                     (and parents (list (or (and (ag-parent agent) (gethash (ag-parent agent) names))
                                                            (ag-parent agent) "")))
-                                    (list (agent-where agent)
+                                    (list (if sub "" (agent-where agent))
                                           (agent-work agent)
                                           (agent-doing agent)
                                           (format-cost (agent-cost agent))
                                           (format-tokens (agent-context agent))
                                           (short-age (- now (ag-state-since agent))))))))))
+
 
 (declaim (ftype function agents-ui usage-total-context view-ids))
 

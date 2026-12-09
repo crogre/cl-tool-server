@@ -129,7 +129,7 @@ Returns NIL or an error message."
   "Give AGENTS without a pane the zellij pane whose title is their title.
 Looks at most every *PANE-MATCH-TTL* seconds."
   (let ((unplaced (remove-if (lambda (agent) (or (agent-placed-p agent) (null (ag-title agent))
-                                                 (eq (ag-state agent) :gone)))
+                                                 (eq (ag-state agent) :gone) (subagent-p agent)))
                              agents))
         (now (unix-now)))
     (when (and unplaced (> (- now *pane-match-at*) *pane-match-ttl*))

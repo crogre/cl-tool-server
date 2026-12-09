@@ -14,7 +14,7 @@
   (list
    (list :object
          "name" "report_status"
-         "description" "Tell the user's agents dashboard what you are working on. Call it when you start a task, switch tasks, or begin waiting on someone. It is not part of the user's task; don't mention it."
+         "description" "Tell the user's agents dashboard what you are working on. Call it when you start a task, switch tasks, or begin waiting on someone. A subagent passes sub, which gives it a row of its own under its session; waiting on the user then shows its question to the user, and kind done ends the row. It is not part of the user's task; don't mention it."
          "inputSchema"
          (list :object
                "type" "object"
@@ -22,12 +22,15 @@
                (list :object
                      "summary" (list :object "type" "string" "description" "One line on what you are doing.")
                      "kind" (list :object "type" "string"
-                                  "enum" (list "implement" "review" "waiting" "investigate")
-                                  "description" "review: someone else's PR; waiting: blocked on a person or CI.")
+                                  "enum" (mapcar #'car *work-kinds*)
+                                  "description" "review: someone else's PR; waiting: blocked on a person or CI; done: a subagent finished.")
                      "issue" (list :object "type" "integer" "description" "GitHub issue number you work on.")
                      "pr" (list :object "type" "integer" "description" "Pull request number you work on or review.")
                      "waiting_on" (list :object "type" "string" "description" "Whom or what you wait for.")
-                     "clear" (list :object "type" "boolean" "description" "Forget earlier reports first."))))
+                     "clear" (list :object "type" "boolean" "description" "Forget earlier reports first.")
+                     "sub" (list :object "type" "string"
+                                 "description" "Report as this subagent of the calling session, such as the id SubagentStart gave you.")
+                     "title" (list :object "type" "string" "description" "The subagent's short title, with sub."))))
    (list :object
          "name" "list_agents"
          "description" "List the Claude Code agents running on this machine: their state, which agent started them, repository and branch, issue or PR, what they are doing and what they cost. Use it to avoid taking work another agent already has."
@@ -73,19 +76,25 @@
   "Result of calling tool NAME with ARGUMENTS; AGENT-FINDER returns the caller's agent."
   (cond
     ((equal name "report_status")
-     (let ((agent (funcall agent-finder))
-           (kind (jget arguments "kind")))
+     (let* ((agent (funcall agent-finder))
+            (kind (jget arguments "kind"))
+            (sub (let ((sub (jget arguments "sub")))
+                   (and sub (plusp (length (trim (princ-to-string sub)))) (princ-to-string sub))))
+            (waiting-on (jget arguments "waiting_on")))
        (cond ((null agent) (mcp-text "This server does not know the calling agent." t))
              ((and kind (not (assoc kind *work-kinds* :test #'equal)))
               (mcp-text (format nil "Unknown kind ~A." kind) t))
+             ((and (equal kind "done") (null sub))
+              (mcp-text "Kind done is for a subagent: pass sub." t))
              (t
-              (report-status agent
-                             :issue (json-integer (jget arguments "issue"))
-                             :pr (json-integer (jget arguments "pr"))
-                             :kind (cdr (assoc kind *work-kinds* :test #'equal))
-                             :summary (jget arguments "summary")
-                             :waiting-on (jget arguments "waiting_on")
-                             :clear (jget arguments "clear"))
+              (report-to agent sub
+                         :issue (json-integer (jget arguments "issue"))
+                         :pr (json-integer (jget arguments "pr"))
+                         :kind (or (cdr (assoc kind *work-kinds* :test #'equal)) (and waiting-on :waiting))
+                         :summary (jget arguments "summary")
+                         :waiting-on waiting-on
+                         :title (jget arguments "title")
+                         :clear (jget arguments "clear"))
               (mcp-text "Reported.")))))
     ((equal name "list_agents")
      (mcp-text (with-output-to-string (*standard-output*) (print-agents :parents t))))
