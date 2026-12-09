@@ -193,6 +193,7 @@
     (check (equal (jget settings "hooks" "SessionStart" 0 "hooks" 0 "command") "agent-hook 2>/dev/null || true"))
     (check (null (jget settings "hooks" "SessionStart" 0 "hooks" 0 "async")) "SessionStart replies, so it is synchronous")
     (check (eq (jget settings "hooks" "Stop" 0 "hooks" 0 "async") t))
+    (check (null (jget settings "hooks" "UserPromptSubmit" 0 "hooks" 0 "async")) "it may carry a budget alert")
     (check (member "Bash(agent-status:*)" (jget settings "permissions" "allow") :test #'equal))))
 
 (defun mcp (json &optional finder)
@@ -206,7 +207,7 @@
   (check (null (mcp "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")) "notifications get no reply")
   (check (equal (mapcar (lambda (tool) (jget tool "name"))
                         (jget (mcp "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") "result" "tools"))
-                '("report_status" "list_agents")))
+                '("report_status" "list_agents" "send_message" "start_agent")))
   (check (= (jget (mcp "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}") "error" "code") -32601))
   (check (eq (jget (mcp "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"report_status\",\"arguments\":{}}}")
                    "result" "isError")
@@ -385,3 +386,327 @@
       (check (equal (call "agent-pr-forge" (agent :branch '(("acme/meta" . 105)))) forge)
              "the branch's own PR")
       (check (equal (call "agent-pr-text" (agent :reported '())) "PR #105")))))
+
+;;; Cost and context
+
+(defun assistant (id model usage &key sidechain)
+  (parse-json (format nil "{\"type\":\"assistant\",~:[~;\"isSidechain\":true,~]\"message\":{\"id\":~S,\"model\":~S,\"usage\":~A}}"
+                      sidechain id model usage)))
+
+(deftest usage-accounting
+  (let ((total (call "make-usage-total")))
+    (call "account-entry" total (assistant "m1" "claude-opus-5-5" "{\"input_tokens\":1000000,\"output_tokens\":10}") t)
+    ;; The same message again, for its next content block, with its final output count.
+    (call "account-entry" total (assistant "m1" "claude-opus-5-5" "{\"input_tokens\":1000000,\"output_tokens\":1000000}") t)
+    (check (< (abs (- (call "usage-total-cost" total) 24.0)) 0.001) "a message counts once, at its latest figures")
+    (check (= (call "usage-total-output" total) 1000000))
+    (call "account-entry" total (assistant "m2" "claude-opus-5-5"
+                                           "{\"input_tokens\":10,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":200,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":200}}")
+          t)
+    (check (= (call "usage-total-context" total) 5210) "context: input, cache reads and writes of the last call")
+    (call "account-entry" total (assistant "s1" "claude-haiku-4-5" "{\"input_tokens\":999999}") nil)
+    (check (= (call "usage-total-context" total) 5210) "a subagent's calls do not fill the context")
+    (check (equal (call "usage-total-model" total) "claude-opus-5-5"))
+    (call "account-entry" total (assistant "x" "<synthetic>" "{\"input_tokens\":5}") t)
+    (check (= (call "usage-total-context" total) 5210) "synthetic messages are no API calls"))
+  (check (equal (call "model-price" "claude-opus-4-5-20251101") '(5.0 25.0 0.50)) "the longest prefix wins")
+  (check (null (call "model-price" "gpt-4")))
+  (check (eql (call "crossed-threshold" 16 '(5 15 30) 5) 15))
+  (check (null (call "crossed-threshold" 16 '(5 15 30) 15)) "each threshold alerts once")
+  (check (equal (call "format-cost" 3.456) "$3.46"))
+  (check (equal (call "format-tokens" 212345) "212k")))
+
+(deftest usage-from-a-file
+  (let ((path (format nil "~A/usage-test-~D.jsonl" (uiop:native-namestring (uiop:temporary-directory)) (random 1000000)))
+        (total (call "make-usage-total")))
+    (unwind-protect
+         (progn
+           (with-open-file (out path :direction :output :if-exists :supersede)
+             (format out "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}~%")
+             (format out "{\"type\":\"assistant\",\"message\":{\"id\":\"a\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":100}}}~%")
+             (format out "{\"type\":\"assistant\",\"message\":{\"id\":\"b\""))  ; a line still being written
+           (check (call "account-file" total path t) "read to its end")
+           (check (= (call "usage-total-input" total) 100))
+           (with-open-file (out path :direction :output :if-exists :append)
+             (format out ",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":7}}}~%"))
+           (call "account-file" total path t)
+           (check (= (call "usage-total-input" total) 107) "the finished line counts on the next pass"))
+      (ignore-errors (delete-file path)))))
+
+;;; Review threads and the focus view
+
+(defparameter *threads-node*
+  "{\"updatedAt\":\"2026-12-01T10:00:00Z\",\"reviewThreads\":{\"nodes\":[
+     {\"id\":\"T1\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"src/a/retry.py\",\"line\":12,
+      \"opener\":{\"totalCount\":2,\"nodes\":[{\"author\":{\"login\":\"bob\"},\"body\":\"Why?\",\"url\":\"t1\",\"createdAt\":\"x\"}]},
+      \"recent\":{\"nodes\":[{\"author\":{\"login\":\"me\"},\"url\":\"c1\",\"viewerDidAuthor\":true},
+                           {\"author\":{\"login\":\"bob\"},\"url\":\"c2\",\"viewerDidAuthor\":false}]}},
+     {\"id\":\"T2\",\"isResolved\":false,\"path\":\"b.py\",\"line\":null,
+      \"opener\":{\"totalCount\":1,\"nodes\":[{\"author\":{\"login\":\"ann\"},\"body\":\"Nit\",\"url\":\"t2\"}]},
+      \"recent\":{\"nodes\":[{\"author\":{\"login\":\"me\"},\"url\":\"c3\",\"state\":\"PENDING\",\"viewerDidAuthor\":true}]}},
+     {\"id\":\"T3\",\"isResolved\":true,\"path\":\"c.py\",\"line\":1,
+      \"opener\":{\"totalCount\":1,\"nodes\":[{\"author\":{\"login\":\"ann\"},\"body\":\"Old\",\"url\":\"t3\"}]},
+      \"recent\":{\"nodes\":[{\"author\":{\"login\":\"ann\"},\"url\":\"c4\"}]}},
+     {\"id\":\"T4\",\"isResolved\":false,\"path\":\"d.py\",\"line\":4,
+      \"opener\":{\"totalCount\":1,\"nodes\":[{\"author\":{\"login\":\"dependabot[bot]\"},\"body\":\"Bump\",\"url\":\"t4\"}]},
+      \"recent\":{\"nodes\":[{\"author\":{\"login\":\"dependabot[bot]\"},\"url\":\"c5\"}]}}]}}")
+
+(defun threads-fixture ()
+  (call "pr-threads-threads" (call "parse-threads" (parse-json *threads-node*) "me" 100)))
+
+(deftest thread-parsing-and-waiting
+  (let* ((threads (threads-fixture))
+         (t1 (first threads)) (t2 (second threads)) (t3 (third threads)) (t4 (fourth threads)))
+    (check (= (length threads) 4))
+    (check (equal (call "thread-place" t1) "retry.py:12"))
+    (check (equal (call "thread-place" t2) "b.py"))
+    (check (equal (call "thread-last-author" t1) "bob"))
+    (check (call "thread-viewer-in" t1))
+    (check (call "thread-waits-p" t1 "me") "bob spoke last")
+    (check (not (call "thread-waits-p" t2 "me")) "you spoke last")
+    (check (call "thread-last-pending" t2) "your reply is still a draft")
+    (check (equal (call "thread-state-text" t2 "me") "your reply is a draft"))
+    (check (not (call "thread-waits-p" t3 "me")) "resolved")
+    (check (not (call "thread-waits-p" t4 "me")) "bots do not wait on you")))
+
+(defun with-threads (pr threads thunk)
+  (let ((key (call "pr-cache-key" pr))
+        (cache (symbol-value (u "*threads*"))))
+    (unwind-protect
+         (progn (cache-put cache key (call "make-pr-threads" :threads threads :fetched 0))
+                (funcall thunk))
+      (cache-remove cache key))))
+
+(deftest focus-groups-by-what-is-next
+  (let* ((forge '("forge.invalid" "acme" "api"))
+         (threads (threads-fixture)))
+    (flet ((pr (number &rest initargs)
+             ;; INITARGS first: the leftmost of two equal keywords wins.
+             (apply (u "make-pr-info") (append initargs (list :number number :forge forge :author "me" :state "OPEN"))))
+           (group (pr) (call "focus-group-of" pr "me")))
+      (let ((replying (pr 1)))
+        (with-threads replying threads
+          (lambda ()
+            (check (eq (group replying) :reply))
+            (check (= (length (call "waiting-threads" replying "me")) 1) "only bob's thread waits"))))
+      (check (eq (group (pr 2 :review-decision "CHANGES_REQUESTED")) :changes))
+      (check (eq (group (pr 3 :checks "FAILURE")) :ci))
+      (check (eq (group (pr 4 :checks "FAILURE" :draft t)) :draft) "a draft's CI can wait")
+      (check (eq (group (pr 41 :mergeable "CONFLICTING" :draft t)) :draft) "so can its conflicts")
+      (check (eq (group (pr 5 :mergeable "CONFLICTING")) :conflicts))
+      (check (eq (group (pr 6 :review-decision "APPROVED")) :merge))
+      (check (eq (group (pr 7)) :waiting))
+      ;; Someone else's PR: only the threads you wrote in concern you.
+      (let ((theirs (pr 8 :author "bob")))
+        (with-threads theirs threads
+          (lambda ()
+            (check (equal (mapcar (u "thread-id") (call "watched-threads" theirs "me")) '("T1" "T2"))
+                   "yours, waiting first")))))))
+
+(deftest focus-rows-sort-by-threads
+  (flet ((row (depth) (call "make-trow" :depth depth)))
+    (let* ((a (row 0)) (b (row 0)) (b1 (row 1)) (b2 (row 1)) (c (row 0)) (c1 (row 1)))
+      (check (equal (call "sort-focus-rows" (list a b b1 b2 c c1)) (list b b1 b2 c c1 a))))))
+
+;;; Stacks
+
+(deftest stacks-follow-branches
+  (let* ((forge '("forge.invalid" "acme" "api"))
+         (prs (loop for (number head base) in '((10 "a" "main") (11 "b" "a") (12 "c" "b") (13 "d" "a")
+                                                (20 "x" "main") (30 "y" "gone"))
+                    collect (call "make-pr-info" :number number :head-ref head :base-ref base
+                                                 :default-branch "main" :forge forge))))
+    (check (equal (mapcar (u "pr-info-number") (call "stack-roots" prs)) '(10 20 30)))
+    (check (equal (mapcar (lambda (entry) (cons (call "pr-info-number" (car entry)) (cdr entry)))
+                          (call "stack-chain" (first prs) prs))
+                  '((10 . 0) (11 . 1) (12 . 2) (13 . 1)))
+           "depth first, each PR above the one it builds on")
+    (check (null (call "stack-note" (first prs) prs)))
+    (check (search "gone" (call "stack-note" (sixth prs) prs)) "its base went away")))
+
+;;; Rows of work
+
+(deftest tree-prefixes
+  (let ((rows (mapcar (lambda (depth) (call "make-trow" :depth depth)) '(0 1 1 2 0))))
+    (call "mark-last-and-prefix" rows)
+    (check (equal (mapcar (u "trow-prefix") rows) '("├─ " "│  ├─ " "│  └─ " "│     └─ " "└─ ")))))
+
+(deftest filters-keep-the-tree-whole
+  (let* ((board (call "make-board" :filter "needle"))
+         (parent (call "make-trow" :kind :parent :number 1 :title "Epic"))
+         (match (call "make-trow" :kind :pr :number 2 :title "the needle" :depth 1))
+         (child (call "make-trow" :kind :thread :number 2 :title "x" :depth 2
+                                  :thread (call "make-review-thread" :path "a" :line 1)))
+         (other (call "make-trow" :kind :pr :number 3 :title "hay" :depth 1)))
+    (check (equal (call "filter-items" board "group" (list parent match child other)) (list parent match child))
+           "the row above a match and the rows under it stay")))
+
+(deftest issues-nest-under-their-parents
+  (let* ((forge '("forge.invalid" "acme" "api"))
+         (chain-a '((1 "Epic" "Epic" 1 4) (2 "Feature" "Feature" 0 2)))
+         (task (lambda (number) (call "make-trow" :kind :issue :forge forge :number number :title "t")))
+         (rows (call "issue-tree-rows"
+                     (list (cons (rest chain-a) (funcall task 30))
+                           (cons '() (funcall task 40))
+                           (cons (rest chain-a) (funcall task 20))))))
+    (check (equal (mapcar (lambda (row) (list (call "trow-kind" row) (call "trow-number" row) (call "trow-depth" row)))
+                          rows)
+                  '((:parent 2 0) (:issue 20 1) (:issue 30 1) (:issue 40 0)))
+           "the feature shows once, its tasks under it")
+    (check (equal (call "trow-note" (first rows)) "0 of 2 done"))))
+
+(deftest start-prompts
+  (check (equal (call "fill-template" "Fix {url}: {title}{nope}" '(:url "u" :title "T")) "Fix u: T{nope}"))
+  (check (equal (call "fill-template" "{a}{b}" '(:a nil :b 2)) "2") "NIL leaves nothing")
+  (let* ((thread (first (threads-fixture)))
+         (pr (call "make-pr-info" :number 5 :url "pr-url" :title "Retry"))
+         (prompt (call "start-prompt" (call "make-trow" :kind :thread :url "t1" :pr pr :thread thread))))
+    (check (search "retry.py:12" prompt))
+    (check (search "pr-url" prompt))
+    (check (search "bob wrote last" prompt))))
+
+;;; Views, keys, help and hints
+
+(defun fake-board (&rest initargs)
+  (apply (u "make-board") initargs))
+
+(deftest views-are-registered-and-switch
+  (let ((ids (call "view-ids")))
+    (check (equal ids '(:inbox :tree :focus :stacks :issues :sessions)))
+    (let ((board (fake-board :view :inbox)))
+      (call "board-key" board :tab '())
+      (check (eq (call "bd-view" board) :tree))
+      (call "board-key" board :backtab '())
+      (call "board-key" board :backtab '())
+      (check (eq (call "bd-view" board) :sessions) "shift-tab wraps around")
+      (call "board-key" board #\3 '())
+      (check (eq (call "bd-view" board) :focus))
+      (call "board-key" board #\9 '())
+      (check (eq (call "bd-view" board) :focus) "a digit with no view does nothing"))))
+
+(deftest help-lists-every-view-and-key
+  (dolist (id (call "view-ids"))
+    (let* ((board (fake-board :view id))
+           (help (format nil "~{~A~%~}" (call "help-lines" board)))
+           (view (call "find-view" id)))
+      (dolist (other (call "view-ids"))
+        (check (search (call "view-label" (call "find-view" other)) help) (format nil "~A names ~A" id other)))
+      (dolist (binding (append (call "view-bindings" view) (symbol-value (u "*global-bindings*"))))
+        (check (search (call "binding-label" binding) help)
+               (format nil "~A's help has ~A" id (call "binding-label" binding)))))))
+
+(deftest status-hints-follow-the-selection
+  (let* ((asking (call "make-agent" :session-id "a" :name "a" :state :needs-you :pending "Permission: Bash ls"))
+         (ended (call "make-agent" :session-id "b" :name "b" :state :gone))
+         (board (fake-board :view :inbox :agents (list asking ended) :all t)))
+    (flet ((status (agent)
+             (setf (slot-value board (u "cursor")) (call "ag-session-id" agent))
+             (call "board-status" board (call "inbox-rows" board))))
+      (check (search "a/n allow/deny" (status asking)))
+      (check (not (search "U reopen" (status asking))))
+      (check (search "U reopen" (status ended)))
+      (check (search "tab views" (status ended)))
+      (check (search "? help" (status ended))))))
+
+(deftest view-bar-numbers-the-views
+  (let* ((board (fake-board :view :focus))
+         (text (format nil "~{~A~}" (mapcar #'car (call "view-bar" board 200)))))
+    (check (search "1 inbox" text))
+    (check (search "3 focus" text))
+    (check (search "6 sessions" text))))
+
+;;; News, notifications and GitHub's replies
+
+(deftest pr-news-for-notifications
+  (flet ((pr (&rest initargs) (apply (u "make-pr-info") :number 1 initargs)))
+    (check (equal (call "pr-news" (pr :reviews '(("bob" . "COMMENTED")))
+                         (pr :reviews '(("bob" . "APPROVED")) :checks "FAILURE") "me")
+                  '("approved by bob" "CI failed")))
+    (check (null (call "pr-news" (pr :checks "FAILURE") (pr :checks "FAILURE") "me")) "old news")
+    (check (null (call "pr-news" (pr) (pr :reviews '(("me" . "APPROVED")))  "me")) "your own review is no news"))
+  (let* ((threads (threads-fixture))
+         (older (list (call "copy-review-thread" (first threads)))))
+    (setf (slot-value (first older) (u "last-url")) "c1")
+    (check (equal (call "thread-news" older threads "me") '("1 new comment by bob")))
+    (check (null (call "thread-news" threads threads "me")))))
+
+(deftest http-replies
+  (multiple-value-bind (status headers body)
+      (call "parse-http-reply" (format nil "HTTP/2.0 200 OK~C~CX-Poll-Interval: 60~C~CLast-Modified: Thu, 03 Dec 2026~C~C~C~C[]"
+                                       #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline))
+    (check (eql status 200))
+    (check (equal (cdr (assoc "x-poll-interval" headers :test #'equal)) "60"))
+    (check (equal (cdr (assoc "last-modified" headers :test #'equal)) "Thu, 03 Dec 2026"))
+    (check (equal body "[]")))
+  (check (eql (call "parse-http-reply" (format nil "HTTP/2.0 304 Not Modified~%~%")) 304)))
+
+;;; Closed sessions and messages
+
+(deftest closed-sessions-are-remembered
+  (let ((path (format nil "~A/closed-test-~D.sexp" (uiop:native-namestring (uiop:temporary-directory)) (random 1000000))))
+    (progv (list (u "*closed-file*") (u "*closed-sessions*")) (list (pathname path) :unread)
+      (unwind-protect
+           (let ((agent (call "make-agent" :session-id "s9" :name "nine" :state :gone :state-since 50
+                                           :transcript "/x.jsonl" :cwd "/w")))
+             (call "remember-closed" (list agent))
+             (call "remember-closed" (list agent))
+             (check (= (length (call "closed-sessions")) 1) "once")
+             (setf (symbol-value (u "*closed-sessions*")) :unread)
+             (check (equal (call "closed-session-name" (first (call "closed-sessions"))) "nine") "read back from disk")
+             (call "forget-closed" "s9")
+             (check (null (call "closed-sessions"))))
+        (ignore-errors (delete-file path))))))
+
+(deftest messages-wait-for-the-prompt
+  (let ((agent (call "make-agent" :session-id "m" :name "m" :state :needs-you
+                                  :zellij-session "nowhere" :zellij-pane "1")))
+    (check (search "Queued" (call "send-agent-message" agent "boss" "status?")))
+    (check (= (length (call "ag-messages" agent)) 1) "not typed into a permission prompt"))
+  (check (search "not the user's approval" (call "agent-message-text" "boss" "hi")))
+  (check (search "no zellij pane" (call "send-agent-message" (call "make-agent" :session-id "n" :name "n") "boss" "x"))))
+
+(deftest mcp-messages-need-a-known-agent
+  (check (eq (jget (mcp "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"to\":\"no-such-agent-x\",\"text\":\"hi\"}}}")
+                   "result" "isError")
+             t)))
+
+(deftest issue-chains-join-up
+  (let* ((forge '("forge.invalid" "acme" "api"))
+         (cache (symbol-value (u "*issue-chains*")))
+         (key (call "forge-key" forge)))
+    (flet ((chain (number &rest above)
+             (cons (cons key number)
+                   (call "make-issue-chain" :number number
+                                            :chain (mapcar (lambda (n) (list n (format nil "i~D" n) "Epic" 0 0)) above))))
+           (row (number) (call "make-trow" :kind :issue :forge forge :number number)))
+      (unwind-protect
+           (progn
+             ;; 12 sits deeper than one fetch reaches: its chain stops at 3.
+             (cache-put cache "forge.invalid" (list* 0 nil (list (chain 10 1 3) (chain 12 3 10 11))))
+             (let ((chains (call "full-chains" (list (row 10) (row 12)))))
+               (check (equal (mapcar #'first (gethash (cons key 12) chains)) '(1 3 10 11))
+                      "the chain of 10 supplies the top")
+               (check (equal (mapcar #'first (gethash (cons key 10) chains)) '(1 3)))))
+        (cache-remove cache "forge.invalid")))))
+
+(deftest quiet-agents
+  (let ((agent (call "make-agent" :session-id "q" :state :working :state-since 1000 :active-at 1100)))
+    (check (= (call "agent-quiet-seconds" agent 1700) 600))
+    (check (not (call "agent-stalled-p" agent 1700)) "ten minutes is still fine")
+    (check (call "agent-stalled-p" agent 1701))
+    (setf (slot-value agent (u "events")) (list (list 1100 :tool "Bash bazel build //...")))
+    (check (equal (call "agent-running-tool" agent) "Bash bazel build //...") "a long build is named")
+    (setf (slot-value agent (u "state")) :done)
+    (check (null (call "agent-quiet-seconds" agent 5000)) "only working agents go quiet")))
+
+(deftest notifier-starts-quietly
+  (let ((agents (symbol-value (u "*agents*")))
+        (agent (call "make-agent" :session-id "notify-test" :name "n" :state :needs-you :state-since 7)))
+    (progv (list (u "*notify-baseline*") (u "*notifications-enabled*")) (list nil nil)
+      (unwind-protect
+           (progn
+             (setf (gethash "notify-test" agents) agent)
+             (call "notify-pass")
+             (check (eql (call "ag-notified" agent) 7) "noted on the first pass, without notifying")
+             (check (symbol-value (u "*notify-baseline*"))))
+        (remhash "notify-test" agents)))))

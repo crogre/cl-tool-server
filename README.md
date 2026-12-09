@@ -119,9 +119,10 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   `~/.config/grit/config.toml` or `.grit/config.toml` (`[ai] command =
   "claude -p"`, optional `verify_command`), with the prompt in `resolve.md`
   next to it.
-- `agents [-i|--inbox] [-t|--tree] [--print-hooks]` shows what every Claude
-  Code agent on this machine is doing. It's described under
-  [Agents board](#agents-board) below.
+- `agents [-i|--inbox] [-t|--tree] [-v|--view NAME] [--print-hooks]` shows
+  what every Claude Code agent on this machine is doing, and your GitHub work
+  beside it. `agent-send NAME TEXT...` passes an agent a message. Both are
+  described under [Agents board](#agents-board) below.
 - `list-dir [DIRECTORY...]` and `show-args [ARGS...]` are small examples.
 
 ## Agents board
@@ -137,9 +138,12 @@ scanner thread in the image fills the registry from three sources:
   permission prompt or a question, and the agent's zellij pane. `agents
   --print-hooks` prints the settings.json fragment to merge into
   `~/.claude/settings.json`. It runs `agent-hook` on each event,
-  asynchronously except for SessionStart. That reply tells each new agent its
-  name and how to report its work. The fragment also allows `agent-status` and
-  the MCP tools, so they don't prompt.
+  asynchronously except for SessionStart and UserPromptSubmit. The
+  SessionStart reply tells each new agent its name and how to report its
+  work; the UserPromptSubmit reply can carry a budget alert (below). The
+  fragment also allows `agent-status`, `agents` and the report and list MCP
+  tools, so they don't prompt. Rerun `bin/install` after an update to merge
+  a changed fragment.
 - **The agents themselves.** An agent runs `agent-status [--issue N] [--pr N]
   [--kind implement|review|waiting|investigate] [--waiting-on WHO]
   [SUMMARY...]` to say what it works on. It can also use the `report_status`
@@ -171,27 +175,94 @@ An agent on someone else's PR counts as a review. An idle agent whose own PR
 waits for reviewers is shown waiting for them. GitHub is only asked about hosts
 `gh` is logged in to, always in the background.
 
-`agents` prints a table. `agents -i` is an inbox that lists agents by what
-needs you: needs you, working, done, waiting, with idle and ended agents
-behind tab. Beside the list are the selected agent's issue and PR (checks and
-reviews), what it asks for, and its recent events. Press `p` to see its live
-screen instead. These keys act on the selected agent through zellij:
+`agents` prints a table, with what each agent has cost so far and how full
+its context is. `agents -i` opens the board on its inbox, `agents -t` on its
+work tree, and `agents --view NAME` on any view. The top line numbers the
+views; Tab and Shift-Tab step through them and a digit picks one. The bottom
+line offers the keys that apply to the selected row, and `?` lists the views
+and every key of the one you are in.
 
-- enter jumps to its pane, across sessions;
-- `r` types a reply into the pane;
-- `a`/`n` answer a permission prompt with Enter or Esc;
-- `x` dismisses the agent until it changes.
+1. **inbox** lists agents by what needs you: needs you, working, done,
+   waiting and ended, with idle ones behind `A`. Beside the list are the
+   selected agent's cost and context, who started it and the agents it
+   started, its issue and PR (checks, reviews and review threads that wait
+   on you), what it asks for, and its recent events; `p` shows its live
+   screen instead. Through zellij, enter jumps to its pane across sessions,
+   `r` types a reply, `a`/`n` answer a permission prompt with Enter or Esc,
+   and `x` dismisses it until it changes. A working agent with nothing new
+   for 10 minutes is marked quiet, with the tool it runs if any, and `N`
+   nudges it with a line typed in for after its current step. `U` reopens an
+   ended agent's session in a new pane, with `claude --resume`.
+2. **tree** is your GitHub work: issues assigned to you, your PRs and review
+   requests, grouped by repository, followed by whatever else agents work on.
+   Each row shows the agents on it and flags work without one; `💬N` counts
+   review threads that wait on your reply. `O` sorts by PR number, issue
+   number, title or PR author.
+3. **focus** groups your PRs by what they need from you next: reply to
+   reviewers, make requested changes, fix CI, resolve conflicts, finish a
+   draft, merge, or wait on reviewers. Under each PR in the first group are
+   the review threads whose last word is someone else's. After yours come the
+   PRs that ask your review, and the PRs of others that hold an open thread
+   you wrote in.
+4. **stacks** shows your PRs as chains, each above the PR whose branch it
+   builds on, and marks a stack whose base branch has no open PR any more.
+5. **issues** puts your issues under the epics and features above them, with
+   how many of each one's sub-issues are done.
+6. **sessions** lists the agents by what they cost at API list prices, with
+   their context and model, then the sessions that ended before, which enter
+   or `U` reopens.
 
-`agents -t` is a tree of your GitHub work: issues assigned to you, your PRs
-and review requests, grouped by repository, followed by whatever else agents
-work on. Each row shows the agents on it, and work without an agent is
-flagged. `O` sorts each repository by PR number, issue number, title or PR
-author, and the filter matches authors too. `s` starts a new agent on an item
-in its local worktree, in a new zellij pane. `t` switches between the two
-views, and
-`?` lists every key. Repositories without agents can be added to
-`~/.config/tool-server/agents.sexp` as `(:repos ("~/work/api"))`, so their
-worktrees are found too.
+In every list of work, enter jumps to the item's agent or opens the item, `o`
+opens it on GitHub, `z` folds its group, and `s` starts a new agent on it in
+its local worktree, in a new zellij pane, with a first prompt for its kind:
+an issue, a PR, a review request, a review thread or an issue above yours.
+`R` fetches everything from GitHub again, and `/` filters as you type,
+keeping the rows above a match and those under it.
+
+GitHub is asked once per search, in parallel: your issues, up to 100 of your PRs (the
+newest and the oldest 50), review requests, and others' PRs you commented
+on or reviewed. A PR's review threads are fetched again only when it changed.
+Your GitHub notifications, polled at the interval GitHub asks and free of
+GraphQL points, bring a fetch sooner; the top bar shows the points left.
+
+**Cost.** A thread of its own reads every transcript from the start, with the
+subagents' transcripts, a few megabytes per pass. Prices are API list prices
+by model, so on a subscription the figure is what the API would have charged.
+Each threshold alerts once per session.
+
+**Notifications.** A desktop notification comes when an agent comes to need
+you, when a session passes a cost or context threshold, and when your PR is
+approved, gets changes requested, fails CI, gets conflicts or gets review
+comments from others. A server that starts takes note of what is already so,
+and does not alert about it.
+
+**Agents and their children.** An agent can start a child with the MCP tool
+`start_agent`, in a new zellij pane beside it; the board shows who started
+whom, and `list_agents` too. `agent-send NAME TEXT...` and the MCP tool
+`send_message` pass an agent a message. It is typed into the agent's pane once
+the agent is at its prompt, never into a permission prompt, and it says that
+it comes from an agent and is not the user's approval. Agents the board or an
+agent starts get `AGENTS_STARTED_BY` and `AGENTS_PARENT` in their
+environment, which the hooks read.
+
+Everything can be set in `~/.config/tool-server/agents.sexp`, one plist:
+
+```lisp
+(:repos ("~/work/api")                 ; repositories without agents, for worktrees
+ :notify (:needs-you t :github t :budget t :stalled nil :sound "Submarine")
+ :cost-alerts (5 15 30)                ; dollars
+ :context-alerts (200000 400000 700000) ; tokens
+ :inject-alerts nil                    ; also tell the agent on its next prompt
+ :stall-after 600                      ; seconds a working agent may be quiet
+ :nudge "Say where you are in one line, then go on."
+ :bots ("github-actions")              ; logins whose comments wait on no one
+ :prompts (:thread "Answer {url} on {place}: {body}"))
+```
+
+`:notify nil` turns notifications off. The `:prompts` keys are `:issue`,
+`:pr`, `:review`, `:thread`, `:parent` and `:branch`, with `{url}`,
+`{title}`, `{number}`, `{branch}`, `{pr-url}`, `{pr-title}`, `{place}`,
+`{path}`, `{line}`, `{author}` and `{body}` filled in.
 
 Agents started before the hooks were installed are matched to their zellij
 pane by the title Claude Code gives it.

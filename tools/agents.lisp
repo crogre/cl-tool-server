@@ -37,7 +37,15 @@
   dismissed               ; STATE-SINCE of the state the user dismissed
   hook-at                 ; when a hook last spoke for it
   registry-status registry-at
-  transcript transcript-offset)
+  transcript transcript-offset
+  active-at               ; when it last did anything: a hook event or a transcript entry
+  usage                   ; a USAGE-TOTAL: tokens, cost and context, from agents-usage.lisp
+  parent                  ; session id of the agent that started it, from $AGENTS_PARENT
+  started-by              ; "board" or an agent's name, from $AGENTS_STARTED_BY
+  (messages '())          ; (FROM . TEXT) queued for it until it can take them, oldest first
+  notified                ; STATE-SINCE of the state a desktop notification was sent for
+  stall-notified          ; ACTIVE-AT of the quiet spell a notification was sent for
+  budget-note)            ; a budget alert to tell the agent on its next prompt
 
 (defvar *agents* (make-hash-table :test 'equal :synchronized t) "Session id -> AGENT.")
 (defvar *agents-lock* (sb-thread:make-mutex :name "agents"))
@@ -114,6 +122,34 @@
 
 (defun parse-int (string)
   (and (stringp string) (parse-integer string :junk-allowed t)))
+
+;;; ~/.config/tool-server/agents.sexp: one plist, such as
+;;;   (:repos ("~/work/api") :notify (:stalled t) :stall-after 900)
+
+(defparameter *agents-config* (merge-pathnames ".config/tool-server/agents.sexp" (user-homedir-pathname)))
+
+(defcache *agents-config-cache* "Config path -> its plist, stamped with the file.")
+
+(defun read-agents-config ()
+  "The plist in *AGENTS-CONFIG*, or NIL."
+  (let ((path (uiop:native-namestring *agents-config*)))
+    (cached (*agents-config-cache* path :stamp (file-stamp path))
+      (ignore-errors
+       (with-open-file (in path :if-does-not-exist nil)
+         (when in
+           (let ((*read-eval* nil)
+                 (*package* (find-package '#:keyword)))
+             (read in nil nil))))))))
+
+(defun agents-option (key default)
+  "The config's value for KEY, or DEFAULT when it has none."
+  (let ((config (read-agents-config)))
+    (if (and (listp config) (member key config)) (getf config key) default)))
+
+(defun expand-home (path)
+  (if (uiop:string-prefix-p "~/" path)
+      (join (string-right-trim "/" (uiop:native-namestring (user-homedir-pathname))) (subseq path 2))
+      path))
 
 ;;; Git, read from files: the scanner looks at every agent every few seconds.
 
@@ -398,6 +434,10 @@ continue from. Called without the lock: only file reads."
                (values entries (+ start span) path
                        (and fresh (null (ag-first-prompt agent)) (first-prompt-in path)))))))))
 
+(defun entry-time (entry)
+  (let ((stamp (jget entry "timestamp")))
+    (and (stringp stamp) (iso-8601-seconds stamp))))
+
 (defun scan-transcript (agent)
   (multiple-value-bind (entries offset path first-prompt) (read-transcript agent)
     (when (or entries first-prompt (not (equal path (ag-transcript agent))))
@@ -406,9 +446,18 @@ continue from. Called without the lock: only file reads."
               (ag-transcript-offset agent) offset)
         (when first-prompt (setf (ag-first-prompt agent) first-prompt))
         (dolist (entry entries)
-          (apply-transcript-entry agent entry (null (ag-hook-at agent))))))))
+          (apply-transcript-entry agent entry (null (ag-hook-at agent)))
+          (let ((time (entry-time entry)))
+            (when (and time (> time (or (ag-active-at agent) 0)))
+              (setf (ag-active-at agent) time))))))))
 
 ;;; The scanner
+
+(defvar *scan-hooks* '()
+  "Functions called with no arguments after every scan, in the scanner thread:
+the notifier and the delivery of queued messages.")
+
+(declaim (ftype function usage-total-cost remember-closed))
 
 (defvar *scanner* nil)
 (defvar *scanner-lock* (sb-thread:make-mutex :name "agents scanner"))
@@ -435,7 +484,78 @@ continue from. Called without the lock: only file reads."
                  (set-state agent :gone now)))
               ((> (- now (ag-state-since agent)) *gone-linger*)
                (remhash (ag-session-id agent) *agents*)))))
-    (resolve-all-work)))
+    (remember-closed (remove :gone (agent-snapshots) :key #'ag-state :test-not #'eq))
+    (resolve-all-work)
+    (dolist (hook *scan-hooks*)
+      (handler-case (funcall hook)
+        (error (condition) (log-message "agents: ~(~A~): ~A" hook condition))))))
+
+;;; Closed sessions, kept on disk so the board can offer to reopen them
+
+(defparameter *closed-file* (merge-pathnames ".cache/tool-server/agents-closed.sexp" (user-homedir-pathname)))
+(defparameter *closed-limit* 50 "Closed sessions remembered.")
+
+(defrecord closed-session id name title cwd branch pr issue cost closed-at)
+
+(defvar *closed-sessions* :unread "Newest first, or :UNREAD before the file is read.")
+(defvar *closed-lock* (sb-thread:make-mutex :name "agents closed"))
+
+(defun closed-to-plist (closed)
+  (list :id (closed-session-id closed) :name (closed-session-name closed)
+        :title (closed-session-title closed) :cwd (closed-session-cwd closed)
+        :branch (closed-session-branch closed) :pr (closed-session-pr closed)
+        :issue (closed-session-issue closed) :cost (closed-session-cost closed)
+        :closed-at (closed-session-closed-at closed)))
+
+(defun closed-sessions ()
+  "Sessions that ended, newest first."
+  (sb-thread:with-recursive-lock (*closed-lock*)
+    (when (eq *closed-sessions* :unread)
+      (setf *closed-sessions*
+            (loop for plist in (ignore-errors
+                                (with-open-file (in *closed-file* :if-does-not-exist nil)
+                                  (and in (let ((*read-eval* nil)
+                                                (*package* (find-package '#:keyword)))
+                                            (read in nil nil)))))
+                  when (and (listp plist) (stringp (getf plist :id)))
+                    collect (apply #'make-closed-session
+                                   (loop for key in '(:id :name :title :cwd :branch :pr :issue :cost :closed-at)
+                                         append (list key (getf plist key)))))))
+    *closed-sessions*))
+
+(defun save-closed-sessions ()
+  (ignore-errors
+   (ensure-directories-exist *closed-file*)
+   (with-open-file (out *closed-file* :direction :output :if-exists :supersede)
+     (with-standard-io-syntax
+       (let ((*package* (find-package '#:keyword)))
+         (prin1 (mapcar #'closed-to-plist *closed-sessions*) out))))))
+
+(defun remember-closed (agents)
+  "Add the ended AGENTS not yet remembered to the closed sessions."
+  (sb-thread:with-recursive-lock (*closed-lock*)
+    (let* ((known (closed-sessions))
+           (new (loop for agent in agents
+                      when (and (ag-transcript agent)
+                                (not (find (ag-session-id agent) known :key #'closed-session-id :test #'equal)))
+                        collect (make-closed-session
+                                 :id (ag-session-id agent) :name (ag-name agent) :title (agent-label agent)
+                                 :cwd (or (ag-cwd agent) (ag-repo agent)) :branch (ag-branch agent)
+                                 :pr (ag-pr agent) :issue (ag-issue agent)
+                                 :cost (let ((usage (ag-usage agent))) (and usage (usage-total-cost usage)))
+                                 :closed-at (ag-state-since agent)))))
+      (when new
+        (setf *closed-sessions*
+              (let ((all (sort (append new known) #'> :key (lambda (c) (or (closed-session-closed-at c) 0)))))
+                (subseq all 0 (min *closed-limit* (length all)))))
+        (save-closed-sessions)))))
+
+(defun forget-closed (id)
+  "Drop session ID from the closed sessions, as when it is reopened."
+  (sb-thread:with-recursive-lock (*closed-lock*)
+    (when (find id (closed-sessions) :key #'closed-session-id :test #'equal)
+      (setf *closed-sessions* (remove id *closed-sessions* :key #'closed-session-id :test #'equal))
+      (save-closed-sessions))))
 
 (defun scan-loop ()
   (loop
@@ -541,7 +661,8 @@ APPLY-GITHUB."
   "Update AGENT from the hook PAYLOAD, a parsed hook input. Pure apart from
 AGENT, so the state machine can be tested on its own."
   (let ((event (jget payload "hook_event_name")))
-    (setf (ag-hook-at agent) now)
+    (setf (ag-hook-at agent) now
+          (ag-active-at agent) now)
     (let ((cwd (jget payload "cwd")))
       (when cwd (setf (ag-cwd agent) cwd)))
     (let ((transcript (jget payload "transcript_path")))
@@ -606,14 +727,22 @@ tasks, or begin waiting on someone, report it with this Bash command:
 For example: agent-status --issue 4182 --kind implement \"Retry failed webhooks with backoff\"
 Use --kind review when reviewing someone else's PR, and --kind waiting with --waiting-on
 when blocked on a person or CI. It prints nothing and is not part of the user's task,
-so don't mention it to the user."
+so don't mention it to the user. `agents` lists the other agents, and
+`agent-send NAME \"text\"` passes one of them a message."
   "Context given to every new agent; ~A is its name.")
 
-(defun session-start-reply (agent)
+(defun hook-context-reply (event text)
   (to-json (list :object "hookSpecificOutput"
-                 (list :object "hookEventName" "SessionStart"
-                       "additionalContext" (format nil *session-context*
-                                                   (or (ag-name agent) "an agent"))))))
+                 (list :object "hookEventName" event "additionalContext" text))))
+
+(defun session-start-reply (agent)
+  (hook-context-reply "SessionStart" (format nil *session-context* (or (ag-name agent) "an agent"))))
+
+(defun take-budget-note (agent)
+  "AGENT's pending budget alert, now cleared, when the config asks to tell agents."
+  (when (and (ag-budget-note agent) (agents-option :inject-alerts nil))
+    (with-agents-lock ()
+      (prog1 (ag-budget-note agent) (setf (ag-budget-note agent) nil)))))
 
 (defcommand agent-hook ()
   "Record a Claude Code hook event, whose JSON arrives on stdin, in the agents registry.
@@ -631,6 +760,11 @@ Install with the settings `agents --print-hooks' prints."
       (when pane
         (setf (ag-zellij-session agent) (first pane)
               (ag-zellij-pane agent) (second pane)))
+      ;; Set in the environment of agents the board or another agent started.
+      (unless (ag-parent agent)
+        (setf (ag-parent agent) (client-getenv "AGENTS_PARENT")))
+      (unless (ag-started-by agent)
+        (setf (ag-started-by agent) (client-getenv "AGENTS_STARTED_BY")))
       (apply-hook-event agent payload))
     (when (member (jget payload "hook_event_name") '("SessionStart" "UserPromptSubmit") :test #'equal)
       (with-agents-lock ()
@@ -642,14 +776,20 @@ Install with the settings `agents --print-hooks' prints."
         (loop repeat 10 until (ag-name agent)
               do (sleep 0.05) (scan-once)))
       (write-string (session-start-reply agent))
-      (terpri))))
+      (terpri))
+    (when (equal (jget payload "hook_event_name") "UserPromptSubmit")
+      (let ((note (take-budget-note agent)))
+        (when note
+          (write-string (hook-context-reply "UserPromptSubmit" note))
+          (terpri))))))
 
 (defparameter *hook-events*
-  '(("SessionStart" nil) ("UserPromptSubmit" t) ("PreToolUse" t) ("PostToolUse" t)
+  '(("SessionStart" nil) ("UserPromptSubmit" nil) ("PreToolUse" t) ("PostToolUse" t)
     ("PostToolUseFailure" t) ("PermissionRequest" t) ("Notification" t) ("Stop" t)
     ("StopFailure" t) ("SessionEnd" t))
   "Hook events agent-hook handles, and whether it runs asynchronously for them.
-SessionStart runs synchronously, as its reply gives the agent its instructions.")
+SessionStart and UserPromptSubmit run synchronously: their replies give the
+agent its instructions and budget alerts.")
 
 (defun hooks-settings ()
   "The settings.json fragment that installs agent-hook."
@@ -662,8 +802,8 @@ SessionStart runs synchronously, as its reply gives the agent its instructions."
                                                         "hooks" (list (list* :object "type" "command"
                                                                              "command" command
                                                                              (when async (list "async" t)))))))))
-          "permissions" (list :object "allow" (list "Bash(agent-status:*)" "mcp__agents__report_status"
-                                                    "mcp__agents__list_agents")))))
+          "permissions" (list :object "allow" (list "Bash(agent-status:*)" "Bash(agents)"
+                                                    "mcp__agents__report_status" "mcp__agents__list_agents")))))
 
 ;;; Who is calling: the agent whose process is an ancestor of the client
 
@@ -850,39 +990,112 @@ branch (git config branch.<name>.issue). --clear forgets earlier reports."
        "")
    100))
 
-(defun print-agents ()
-  (let ((now (unix-now))
-        (agents (sorted-agents)))
+(defun agent-display-name (agent)
+  (or (ag-name agent) (subseq (ag-session-id agent) 0 8)))
+
+(defun find-agent-named (name)
+  "The live agent called NAME, or whose session id starts with NAME."
+  (let ((agents (remove :gone (agent-snapshots) :key #'ag-state)))
+    (real-agent (or (find name agents :key #'ag-name :test #'equal)
+                    (find-if (lambda (agent) (uiop:string-prefix-p name (ag-session-id agent))) agents)))))
+
+(defun real-agent (agent)
+  "The registry's own AGENT, for a snapshot of it."
+  (and agent (find-agent (ag-session-id agent))))
+
+(defun agent-children (agent agents)
+  (remove-if-not (lambda (other) (equal (ag-parent other) (ag-session-id agent))) agents))
+
+;;; Quiet agents: working, but with nothing new for a while
+
+(defparameter *stall-after* 600 "Seconds a working agent may be quiet before it counts as stalled.")
+
+(defun agent-quiet-seconds (agent &optional (now (unix-now)))
+  "How long working AGENT has done nothing visible, or NIL if it isn't working."
+  (and (eq (ag-state agent) :working)
+       (- now (max (or (ag-active-at agent) 0) (ag-state-since agent)))))
+
+(defun agent-stalled-p (agent &optional (now (unix-now)))
+  (let ((quiet (agent-quiet-seconds agent now)))
+    (and quiet (> quiet (agents-option :stall-after *stall-after*)))))
+
+(defun agent-running-tool (agent)
+  "The tool AGENT last started, while no other event followed: a long build is not a stall."
+  (let ((event (first (ag-events agent))))
+    (and event (eq (second event) :tool) (third event))))
+
+;;; Money and tokens, as the usage scanner counts them
+
+(defun format-cost (cost)
+  (cond ((null cost) "")
+        ((< cost 0.005) "$0")
+        ((< cost 100) (format nil "$~,2F" cost))
+        (t (format nil "$~D" (round cost)))))
+
+(defun format-tokens (tokens)
+  (cond ((or (null tokens) (zerop tokens)) "")
+        ((< tokens 1000) (format nil "~D" tokens))
+        ((< tokens 1000000) (format nil "~Dk" (round tokens 1000)))
+        (t (format nil "~,1FM" (/ tokens 1000000)))))
+
+(defun agent-cost (agent)
+  (let ((usage (ag-usage agent))) (and usage (usage-total-cost usage))))
+
+(defun agent-context (agent)
+  (let ((usage (ag-usage agent))) (and usage (usage-total-context usage))))
+
+(defun print-agents (&key parents)
+  "The agents as a table; PARENTS adds who started each one."
+  (let* ((now (unix-now))
+         (agents (sorted-agents))
+         (names (make-hash-table :test 'equal)))
+    (dolist (agent agents) (setf (gethash (ag-session-id agent) names) (agent-display-name agent)))
     (if (null agents)
         (format t "No Claude Code sessions are running.~%")
-        (print-table '("" "Agent" "Where" "Work" "Doing" "Age")
+        (print-table (append '("" "Agent") (and parents '("Parent"))
+                             '("Where" "Work" "Doing" "Cost" "Context" "Age"))
                      (loop for agent in agents
-                           collect (list (state-symbol (ag-state agent))
-                                         (or (ag-name agent) (subseq (ag-session-id agent) 0 8))
-                                         (agent-where agent)
-                                         (agent-work agent)
-                                         (agent-doing agent)
-                                         (short-age (- now (ag-state-since agent)))))))))
+                           collect (append
+                                    (list (state-symbol (ag-state agent)) (agent-display-name agent))
+                                    (and parents (list (or (and (ag-parent agent) (gethash (ag-parent agent) names))
+                                                           (ag-parent agent) "")))
+                                    (list (agent-where agent)
+                                          (agent-work agent)
+                                          (agent-doing agent)
+                                          (format-cost (agent-cost agent))
+                                          (format-tokens (agent-context agent))
+                                          (short-age (- now (ag-state-since agent))))))))))
 
-(declaim (ftype function agents-ui))
+(declaim (ftype function agents-ui usage-total-context view-ids))
 
-(defparameter *agents-usage* "usage: agents [-i|--inbox] [-t|--tree] [--print-hooks]")
+(defparameter *agents-usage*
+  "usage: agents [-i|--inbox] [-t|--tree] [-v|--view NAME] [--print-hooks]")
 
 (defcommand agents (&rest args)
   "Show what every Claude Code agent on this machine is doing.
-usage: agents [-i|--inbox] [-t|--tree] [--print-hooks]
+usage: agents [-i|--inbox] [-t|--tree] [-v|--view NAME] [--print-hooks]
 
 Without options, print a table. --inbox browses agents by what needs you,
---tree browses your GitHub issues and PRs with the agents working on them;
-press ? there for keys. --print-hooks prints the settings.json fragment
-that feeds the registry from Claude Code hooks."
+--tree your GitHub issues and PRs with the agents working on them, and
+--view opens any view: inbox, tree, focus, stacks, issues or sessions.
+Tab, Shift-Tab and the digits switch views there; press ? for every key.
+--print-hooks prints the settings.json fragment that feeds the registry
+from Claude Code hooks."
   (let ((mode :table))
-    (dolist (arg args)
-      (cond ((member arg '("-i" "--inbox") :test #'string=) (setf mode :inbox))
-            ((member arg '("-t" "--tree") :test #'string=) (setf mode :tree))
-            ((string= arg "--print-hooks") (setf mode :hooks))
-            (t (error 'command-failed :code 2
-                                      :message (format nil "unknown argument ~A~%~A" arg *agents-usage*)))))
+    (flet ((usage (control &rest more)
+             (error 'command-failed :code 2
+                                    :message (format nil "~?~%~A" control more *agents-usage*))))
+      (loop while args
+            do (let ((arg (pop args)))
+                 (cond ((member arg '("-i" "--inbox") :test #'string=) (setf mode :inbox))
+                       ((member arg '("-t" "--tree") :test #'string=) (setf mode :tree))
+                       ((member arg '("-v" "--view") :test #'string=)
+                        (let ((name (or (pop args) (usage "~A needs a view name" arg))))
+                          (setf mode (or (find name (view-ids) :test #'string-equal)
+                                         (usage "unknown view ~A; the views are ~{~(~A~)~^, ~}"
+                                                name (view-ids))))))
+                       ((string= arg "--print-hooks") (setf mode :hooks))
+                       (t (usage "unknown argument ~A" arg))))))
     (case mode
       (:hooks (write-string (to-json (hooks-settings))) (terpri))
       (:table (ensure-scanner) (print-agents))
