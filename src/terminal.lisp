@@ -14,12 +14,22 @@
 (defstruct (terminal (:constructor %make-terminal (fd output saved)))
   fd output saved (pending '()))
 
+(defparameter *wide-symbols*
+  #(#x231A #x231B #x23E9 #x23EA #x23EB #x23EC #x23F0 #x23F3 #x25FD #x25FE
+    #x2614 #x2615 #x2648 #x2649 #x264A #x264B #x264C #x264D #x264E #x264F #x2650 #x2651 #x2652 #x2653
+    #x267F #x2693 #x26A1 #x26AA #x26AB #x26BD #x26BE #x26C4 #x26C5 #x26CE #x26D4 #x26EA #x26F2
+    #x26F3 #x26F5 #x26FA #x26FD #x2705 #x270A #x270B #x2728 #x274C #x274E #x2753 #x2754 #x2755
+    #x2757 #x2795 #x2796 #x2797 #x27B0 #x27BF #x2B1B #x2B1C #x2B50 #x2B55)
+  "The symbols below U+1F000 that show as emoji, two columns wide, by default.
+The rest of their blocks, such as ✔ ✗ ✎ ⚠, take one.")
+
 (defun char-width (char)
   "Terminal columns CHAR takes; emoji and other wide characters take two.
-Approximate: symbol and dingbat blocks count as wide for their emoji, CJK
-and fullwidth forms are wide, and so is everything from U+1F000 on."
+Approximate: emoji-presentation symbols, CJK and fullwidth forms are wide,
+and so is everything from U+1F000 on."
   (let ((code (char-code char)))
-    (if (or (<= #x1100 code #x115F) (<= #x2600 code #x27BF) (<= #x2B00 code #x2BFF)
+    (if (or (<= #x1100 code #x115F)
+            (and (<= #x231A code #x2B55) (find code *wide-symbols*))
             (<= #x2E80 code #xA4CF) (<= #xAC00 code #xD7A3) (<= #xF900 code #xFAFF)
             (<= #xFE30 code #xFE4F) (<= #xFF00 code #xFF60) (<= #xFFE0 code #xFFE6)
             (>= code #x1F000))
@@ -204,8 +214,14 @@ Keys are characters (control keys as their control characters) or one of
             (setf (terminal-pending terminal) (decode-keys (subseq buffer 0 count)))
             (pop (terminal-pending terminal)))))))
 
-;;; Styled lines. A span is (TEXT . SGR), SGR being the parameters of an
-;;; ESC[...m sequence such as "1;33", or NIL for the default look.
+;;; Styled lines. A span is (TEXT . STYLE). STYLE is SGR, the parameters of
+;;; an ESC[...m sequence such as "1;33" or NIL for the default look, or
+;;; (SGR . URL) for text that is also a link (OSC 8), which terminals such as
+;;; Ghostty open on a click.
+
+(defun link-style (sgr url)
+  "The style of a span drawn with SGR that links to URL, when there is one."
+  (if url (cons sgr url) sgr))
 
 (defun fit-spans-to-width (spans width &optional base)
   "SPANS drawn into exactly WIDTH columns, cut or padded with spaces. BASE, an
@@ -213,13 +229,17 @@ SGR string such as \"7\", applies to every span and to the padding."
   (let ((used 0)
         (base (if (and base (plusp (length base))) (concatenate 'string ";" base) "")))
     (with-output-to-string (out)
-      (loop for (text . sgr) in spans
+      (loop for (text . style) in spans
+            for sgr = (if (consp style) (car style) style)
+            for url = (and (consp style) (cdr style))
             while (< used width)
             do (format out "~C[0~@[;~A~]~Am" #\Esc sgr base)
+               (when url (format out "~C]8;;~A~C\\" #\Esc url #\Esc))
                (loop for char across text
                      for w = (char-width char)
                      while (<= (+ used w) width)
-                     do (write-char char out) (incf used w)))
+                     do (write-char char out) (incf used w))
+               (when url (format out "~C]8;;~C\\" #\Esc #\Esc)))
       (format out "~C[0~Am" #\Esc base)
       (loop repeat (- width used) do (write-char #\Space out))
       (format out "~C[0m" #\Esc))))

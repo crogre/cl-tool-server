@@ -42,13 +42,17 @@
   (agents '()) (generation -1)
   (worktrees (make-hash-table :test 'equal)) ; forge key or repo dir -> ((BRANCH . PATH) ...)
   (worktrees-at 0) worktrees-loading
-  chosen closed)
+  chosen closed
+  (views '*views*)      ; the symbol whose value lists the board's views
+  (title "agents")      ; the name at the left of the top bar
+  hosts)                ; the GitHub hosts of its work, or NIL for those of the agents
 
 ;;; A row of a list of work: an issue, a PR, a review thread, an issue above
 ;;; yours, or an agent's branch, with the agents on it. DEPTH nests it under
 ;;; the row before it with a smaller depth; ITEM-ROWS sets LAST and PREFIX.
 (defrecord trow key kind forge number title url pr agents worktree branch last
-  (depth 0) (prefix "") thread note note-sgr type)
+  (depth 0) (prefix "") thread note note-sgr type
+  info)   ; what a view's own drawing needs of the row, such as gh-status's issue
 
 ;;; Views and key bindings
 
@@ -71,29 +75,32 @@
 the board, the rows, the selected row and agent; it returns true to leave."
   `(make-binding :keys ,keys :label ,label :help ,help :hint ,hint :action ,action))
 
-(defvar *views* '() "The views, in the order Tab steps through them.")
+(defvar *views* '() "The agents board's views, in the order Tab steps through them.")
 
-(defun register-view (view)
-  "Add VIEW, or replace the one with its id where it stands."
-  (let ((at (position (view-id view) *views* :key #'view-id)))
+(defun register-view (view &optional (set '*views*))
+  "Add VIEW to the views of SET, a symbol, or replace the one with its id where it stands."
+  (let* ((views (symbol-value set))
+         (at (position (view-id view) views :key #'view-id)))
     (if at
-        (setf (nth at *views*) view)
-        (setf *views* (append *views* (list view))))
+        (setf (nth at (symbol-value set)) view)
+        (setf (symbol-value set) (append views (list view))))
     (view-id view)))
 
-(defun view-ids () (mapcar #'view-id *views*))
+(defun view-ids (&optional (set '*views*)) (mapcar #'view-id (symbol-value set)))
 
-(defun find-view (id) (find id *views* :key #'view-id))
+(defun find-view (id &optional (set '*views*)) (find id (symbol-value set) :key #'view-id))
+
+(defun board-views (board) (symbol-value (bd-views board)))
 
 (defun board-view (board)
-  (or (find-view (bd-view board)) (first *views*)))
+  (or (find-view (bd-view board) (bd-views board)) (first (board-views board))))
 
 (defun switch-view (board id)
   (unless (eq id (bd-view board))
     (setf (bd-view board) id (bd-cursor board) nil (bd-top board) 0 (bd-preview board) nil)))
 
 (defun step-view (board delta)
-  (let* ((ids (view-ids))
+  (let* ((ids (view-ids (bd-views board)))
          (at (or (position (bd-view board) ids) 0)))
     (switch-view board (nth (mod (+ at delta) (length ids)) ids))))
 
@@ -633,6 +640,9 @@ checked out where. The board shows what it last read meanwhile."
   (cdr (first (and forge (gethash (forge-key forge) (bd-worktrees board))))))
 
 (defun tree-hosts (board)
+  (or (bd-hosts board) (agent-hosts board)))
+
+(defun agent-hosts (board)
   (remove-duplicates
    (remove-if-not #'gh-host-p
                   (remove nil (mapcar (lambda (agent) (first (ag-forge agent))) (bd-agents board))))
@@ -1022,7 +1032,7 @@ a plist of the same shape, replaces any of them.")
    (bind '(#\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9) "1 … 9" "go to that view (the top bar numbers them)"
          :action (lambda (board rows row agent)
                    (declare (ignore rows row agent))
-                   (let ((view (nth (1- (digit-char-p *key*)) *views*)))
+                   (let ((view (nth (1- (digit-char-p *key*)) (board-views board))))
                      (when view (switch-view board (view-id view))))
                    nil))
    (bind '(#\/) "/" "filter as you type; enter keeps it, esc drops it" :hint "/ filter"
@@ -1225,8 +1235,8 @@ a plist of the same shape, replaces any of them.")
   "Spans of the top bar: the views, numbered, the current one marked, then the view's information."
   (let* ((current (board-view board))
          (left (append
-                (list (cons " agents " "1"))
-                (loop for view in *views*
+                (list (cons (format nil " ~A " (bd-title board)) "1"))
+                (loop for view in (board-views board)
                       for i from 1
                       for badge = (and (view-badge view) (funcall (view-badge view) board))
                       append (list (cons " " nil)
@@ -1251,8 +1261,8 @@ a plist of the same shape, replaces any of them.")
                                   (mapcar (lambda (more) (format nil "  ~14A ~A" "" more)) (rest text)))))))
       (append
        (list "" "Views: tab and shift-tab step through them, a digit picks one, and"
-             "`agents --view NAME` opens one." "")
-       (loop for v in *views*
+             (format nil "`~A --view NAME` opens one." (bd-title board)) "")
+       (loop for v in (board-views board)
              for i from 1
              append (let ((text (wrap-text (view-doc v) 76)))
                       (cons (format nil "  ~:[ ~;▶~] ~D ~8A ~A" (eq v view) i (view-label v) (first text))
@@ -1362,7 +1372,8 @@ return true to leave."
               (bd-agents board) (agent-snapshots))))
     (place-agents (bd-agents board))
     (when (view-github (board-view board))
-      (refresh-board-worktrees board))
+      (refresh-board-worktrees board)
+      (when (bd-hosts board) (refresh-stale-github (bd-hosts board))))
     (let ((rows (board-rows board)))
       (unless (and (bd-cursor board) (find (bd-cursor board) rows :key #'row-key :test #'equal))
         (let ((first (find-if #'selectable-p rows)))
@@ -1375,9 +1386,11 @@ return true to leave."
               ((or (bd-editing board) (bd-reply board)) (board-text-key board key rows))
               ((board-key board key rows) (return)))))))
 
-(defun agents-ui (view)
-  "Browse the agents on the client's terminal, starting in VIEW, a view id."
-  (let ((board (make-board :view view)))
+(defun agents-ui (view &key (views '*views*) (title "agents") hosts folded)
+  "Browse the agents on the client's terminal, starting in VIEW, a view id of
+VIEWS, the symbol of a list of views. HOSTS are the GitHub hosts of the work
+shown, NIL for those of the agents. FOLDED are the keys of groups that start folded."
+  (let ((board (make-board :view view :views views :title title :hosts hosts :folded folded)))
     (unwind-protect
          (with-terminal (terminal)
            (setf (bd-terminal board) terminal)

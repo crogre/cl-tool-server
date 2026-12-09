@@ -26,7 +26,7 @@
         ((pr-info-draft pr) :draft)
         ((failing-checks-p pr) :ci)
         ((equal (pr-info-mergeable pr) "CONFLICTING") :conflicts)
-        ((equal (pr-info-review-decision pr) "APPROVED") :merge)
+        ((pr-approved-p pr) :merge)
         (t :waiting)))
 
 (defun watched-threads (pr viewer)

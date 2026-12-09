@@ -1,0 +1,482 @@
+(in-package #:tool-server-user)
+
+;;; gh-status: your GitHub work at a glance, on the agents board's framework
+;;; with views of its own. Everything comes from github.lisp's caches, which
+;;; the agents board shares, so having both open costs no extra requests.
+;;;
+;;;  - prs: your open PRs grouped by what each needs next, a line each with its
+;;;    review, check counts, threads waiting on you, conflicts, age and issue;
+;;;  - issues: your issues under the epics above them, with their state,
+;;;    progress and the PRs that close them. Closed epics are left out, and a
+;;;    closed issue shows only while the epic nearest above it is open;
+;;;  - reviews: PRs that ask your review, yours or your teams', and others'
+;;;    PRs with threads that wait on your reply.
+;;;
+;;; Numbers are links (OSC 8), which Ghostty and other terminals open on a click.
+
+(defvar *gh-views* '() "gh-status's views, in the order Tab steps through them.")
+
+(defparameter *pr-groups* '(:reply :changes :ci :conflicts :merge :waiting :draft)
+  "The groups of the prs view, in order: the focus view's, for your own PRs.")
+
+;;; Cells
+
+(defun link (text sgr url)
+  (cons text (link-style sgr url)))
+
+(defun pad-spans (spans width)
+  "SPANS cut or padded to WIDTH columns, then a space."
+  (append (clip-spans spans width) (list (cons " " nil))))
+
+(defun ref-span (number url &optional (sgr "1"))
+  (link (format nil "#~D" number) sgr url))
+
+(defun age-text (iso now)
+  (let ((then (and iso (iso-8601-seconds iso))))
+    (if then (short-age (max 0 (- now then))) "")))
+
+(defun review-spans (pr)
+  "Where PR's review stands: draft, approved, changes requested, asked of whom, or nobody."
+  (let ((decision (pr-info-review-decision pr))
+        (approved (reviewers-in pr "APPROVED"))
+        (changes (reviewers-in pr "CHANGES_REQUESTED")))
+    (list
+     (cond ((pr-info-draft pr) (cons "◌ draft" "2"))
+           ((or (equal decision "CHANGES_REQUESTED") (and changes (not (equal decision "APPROVED"))))
+            (cons (format nil "✎ ~{~A~^ ~}" (or changes '("changes"))) "31"))
+           ((pr-approved-p pr)
+            (cons (format nil "✔ ~{~A~^ ~}" (or approved '("approved"))) "32"))
+           ((pr-info-reviewers pr) (cons (format nil "? ~{~A~^ ~}" (pr-info-reviewers pr)) "33"))
+           (t (cons "· no review" "2"))))))
+
+(defun checks-spans (pr)
+  "PR's checks as counts, failures first: ✗2 …4 ✓30."
+  (let ((counts (pr-info-check-counts pr)))
+    (if counts
+        (destructuring-bind (&key passed failed pending &allow-other-keys) counts
+          (or (remove nil (list (and (plusp failed) (cons (format nil "✗~D " failed) "31"))
+                                (and (plusp pending) (cons (format nil "…~D " pending) "33"))
+                                (and (plusp passed) (cons (format nil "✓~D" passed) "32"))))
+              (list (cons "skipped" "2"))))
+        (let ((text (checks-text pr)))
+          (list (cons (or text "–") (checks-sgr text)))))))
+
+(defun threads-span (pr viewer)
+  (let ((waiting (length (waiting-threads pr viewer))))
+    (cons (if (plusp waiting) (format nil "💬~D" waiting) "") "31")))
+
+(defun conflict-span (pr)
+  (if (equal (pr-info-mergeable pr) "CONFLICTING") (cons "⚠" "31") (cons "" nil)))
+
+(defun pr-state-glyph (pr)
+  "A glyph and SGR for PR's state: ◌ draft, ● open, ✔ merged, ✗ closed."
+  (let ((state (pr-info-state pr)))
+    (cond ((equal state "MERGED") (values "✔" "35"))
+          ((equal state "CLOSED") (values "✗" "2"))
+          ((pr-info-draft pr) (values "◌" "2"))
+          (t (values "●" "32")))))
+
+(defun freshest-pr (pr)
+  "The cached details of PR if there are any, as they are fresher than an issue's list."
+  (or (and (pr-info-forge pr) (pr-details (pr-info-forge pr) (pr-info-number pr))) pr))
+
+(defun pr-list-spans (prs)
+  "#N and its state glyph for each of PRS, as links."
+  (loop for pr in (mapcar #'freshest-pr prs)
+        append (multiple-value-bind (glyph sgr) (pr-state-glyph pr)
+                 (list (ref-span (pr-info-number pr) (pr-info-url pr) nil)
+                       (cons glyph sgr)
+                       (cons " " nil)))))
+
+(defun agent-spans (row)
+  "The first agent on ROW, if any, and how many more."
+  (let ((agents (trow-agents row)))
+    (when agents
+      (let ((agent (first agents)))
+        (list (cons (state-mark (ag-state agent)) (state-color (ag-state agent)))
+              (cons (format nil " ~A" (or (ag-name agent) "agent")) "2")
+              (cons (if (rest agents) (format nil " +~D" (length (rest agents))) "") "2"))))))
+
+(defun columns (cols selected prefix fixed title tail &optional (tail-max 24))
+  "A row's line: the cursor and PREFIX, FIXED cells ((SPANS . WIDTH) ...), TITLE
+in the room left, then TAIL spans, at most TAIL-MAX wide."
+  (let* ((lead (list (cons (if selected "▶ " "  ") nil) (cons (or prefix "") "2")))
+         (tail-width (min tail-max (spans-width tail)))
+         (room (max 10 (- cols (spans-width lead) (reduce #'+ fixed :key (lambda (cell) (1+ (cdr cell))))
+                          tail-width 2))))
+    (fit-spans-to-width
+     (append lead
+             (loop for (spans . width) in fixed append (pad-spans spans width))
+             (clip-spans title room)
+             (list (cons " " nil))
+             (clip-spans tail tail-width))
+     cols (and selected "7"))))
+
+(defun draw-gh-rows (board rows cols height line)
+  "Body lines: group headers, and each item drawn by LINE, a function of the
+row, the width and whether it is selected."
+  (let ((index (cursor-index board rows))
+        (lines '()))
+    (scroll-to board index height)
+    (loop for row from 0 below height
+          for i = (+ (bd-top board) row)
+          for item = (nth i rows)
+          for selected = (eql i index)
+          do (push (cond ((null item) "")
+                         ((eq (first item) :group)
+                          (fit-spans-to-width
+                           (list (cons (if selected "▶" " ") nil)
+                                 (cons (if (member (second item) (bd-folded board) :test #'equal) "▸ " "▾ ") "2")
+                                 (cons (third item) "1")
+                                 (cons (format nil "  ~D" (fourth item)) "2"))
+                           cols (and selected "7")))
+                         (t (funcall line (second item) cols selected)))
+                   lines))
+    (nreverse lines)))
+
+;;; PRs
+
+(defun gh-work-items (board)
+  (board-work-items board))
+
+(defun prs-groups (board)
+  "((LABEL KEY TROW ...) ...): your open PRs by what each needs next."
+  (let ((agents (remove-if #'subagent-p (live-agents board)))
+        (groups (mapcar #'list *pr-groups*)))
+    (dolist (items (gh-work-items board))
+      (let ((viewer (work-items-viewer items)))
+        (dolist (pr (work-items-authored items))
+          (let ((cell (assoc (focus-group-of pr viewer) groups)))
+            (when cell
+              (let ((row (pr-trow board pr (pr-agents agents pr))))
+                (setf (trow-info row) viewer)
+                (push row (cdr cell))))))))
+    (loop for (id . rows) in groups
+          when rows
+            collect (list* (second (assoc id *focus-groups*)) (list :gh id)
+                           (sort (nreverse rows) #'string> :key (lambda (row) (or (pr-info-updated-at (trow-pr row)) "")))))))
+
+(defun prs-rows (board)
+  (item-rows board (prs-groups board)))
+
+(defun pr-line (row cols selected)
+  (let* ((pr (trow-pr row))
+         (now (unix-now))
+         (issue (first (pr-info-closing pr))))
+    (columns cols selected nil
+             (list (cons (list (ref-span (pr-info-number pr) (pr-info-url pr))) 6)
+                   (cons (review-spans pr) 20)
+                   (cons (checks-spans pr) 13)
+                   (cons (list (threads-span pr (trow-info row))) 4)
+                   (cons (list (conflict-span pr)) 1)
+                   (cons (list (cons (age-text (pr-info-updated-at pr) now) "2")) 4)
+                   (cons (if issue
+                             (list (ref-span (car issue) (forge-url (pr-info-forge pr) :issue (car issue)) "36"))
+                             (list (cons "–" "2")))
+                         6))
+             (list (cons (one-line (pr-info-title pr) 300) nil))
+             (agent-spans row))))
+
+(defun prs-badge (board)
+  "How many of your PRs need you: replies, changes, CI or conflicts."
+  (let ((count (loop for (nil (nil id) . rows) in (prs-groups board)
+                     when (member id '(:reply :changes :ci :conflicts)) sum (length rows))))
+    (and (plusp count) (format nil "~D" count))))
+
+;;; Issues
+
+(defun epic-p (type) (equal type "Epic"))
+
+(defun issue-shown-p (issue above)
+  "Whether ISSUE, an ISSUE-CHAIN with the chain ABOVE it, belongs in the view:
+open ones do; a closed one only while the epic nearest above it is open."
+  (cond ((equal (issue-chain-state issue) "OPEN") t)
+        ((epic-p (issue-chain-type issue)) nil)
+        (t (let ((epic (find-if #'epic-p (reverse above) :key #'third)))
+             (and epic (equal (sixth epic) "OPEN"))))))
+
+(defun issue-agents (agents forge number prs)
+  "Those of AGENTS on issue NUMBER of FORGE or on one of its PRS."
+  (sorted-agents
+   (remove-if-not (lambda (agent)
+                    (or (and (same-forge-p agent forge) (eql (ag-issue agent) number))
+                        (some (lambda (pr) (agent-on-pr-p agent forge (pr-info-number pr))) prs)))
+                  agents)))
+
+(defun issue-trow (board issue agents)
+  (let* ((forge (issue-chain-forge issue))
+         (prs (mapcar #'freshest-pr (issue-chain-prs issue)))
+         (branches (remove nil (mapcar #'pr-info-head-ref prs))))
+    (make-trow :key (list :issue (forge-key forge) (issue-chain-number issue)) :kind :issue :forge forge
+               :number (issue-chain-number issue) :title (issue-chain-title issue) :url (issue-chain-url issue)
+               :type (issue-chain-type issue) :info issue :branch (first branches)
+               :pr (find "OPEN" prs :key #'pr-info-state :test #'equal)
+               :worktree (or (worktree-for board forge branches) (any-worktree board forge))
+               :agents (issue-agents agents forge (issue-chain-number issue) prs))))
+
+(defun parent-trow (forge entry depth)
+  "A row for ENTRY, (NUMBER TITLE TYPE DONE TOTAL STATE URL), an issue above yours."
+  (destructuring-bind (number title type &optional done total state url) entry
+    (declare (ignore done total state))
+    (make-trow :key (list :parent (forge-key forge) number) :kind :parent :forge forge
+               :number number :title title :type type :depth depth :info entry
+               :url (or url (forge-url forge :issue number)))))
+
+(defun issues-groups (board)
+  "((LABEL KEY TROW ...) ...): your issues under the issue at the top of their
+chain, with the issues between as rows of their own."
+  (let ((agents (remove-if #'subagent-p (live-agents board)))
+        (groups '()))
+    (dolist (host (tree-hosts board))
+      (let* ((issues (issue-chains-of host))
+             (rows (mapcar (lambda (issue) (issue-trow board issue agents)) issues))
+             (chains (full-chains rows))
+             (roots (make-hash-table :test 'equal)))
+        ;; The issues at the top of a chain, so one of yours there heads its group.
+        (loop for row in rows
+              do (let ((above (gethash (cons (forge-key (trow-forge row)) (trow-number row)) chains)))
+                   (when above (setf (gethash (cons (forge-key (trow-forge row)) (first (first above))) roots) t))))
+        (loop for row in rows
+              for issue = (trow-info row)
+              for forge = (trow-forge row)
+              for above = (gethash (cons (forge-key forge) (trow-number row)) chains)
+              for heads = (and (null above) (gethash (cons (forge-key forge) (trow-number row)) roots))
+              when (and (issue-shown-p issue above) (not heads))
+                do (let* ((root (first above))
+                          (key (if root (list :epic (forge-key forge) (first root)) (list :loose (forge-key forge))))
+                          (cell (assoc key groups :test #'equal)))
+                     (unless cell
+                       (setf cell (list key (issue-group-label forge root rows)))
+                       (push cell groups))
+                     (setf (cddr cell) (append (cddr cell) (list (cons (rest above) row))))))))
+    ;; Epics first, by number; the issues without one last.
+    (loop for (key label . entries) in (stable-sort (reverse groups) #'<
+                                                    :key (lambda (group)
+                                                           (if (eq (first (first group)) :loose)
+                                                               most-positive-fixnum
+                                                               (third (first group)))))
+          collect (list* label key (issue-rows entries)))))
+
+(defun issue-group-label (forge root rows)
+  "The heading of the group under ROOT, a chain entry, or of the issues without one."
+  (if root
+      (destructuring-bind (number title type &optional done total state url) root
+        (declare (ignore url))
+        (let ((mine (find number rows :key #'trow-number)))
+          (format nil "~A #~D ~A~@[ · ~A~]~:[~; · closed~]~:[~; · yours~]"
+                  (type-letter type) number title
+                  (and total (plusp total) (format nil "~D/~D done" (or done 0) total))
+                  (equal state "CLOSED") mine)))
+      (format nil "~A · no epic" (repo-label forge))))
+
+(defun issue-rows (entries)
+  "Rows for ENTRIES, ((CHAIN-BELOW-ROOT . TROW) ...): each issue under the
+issues between it and the root, those shown once, in the order of their numbers."
+  (let ((sorted (stable-sort (copy-list entries)
+                             (lambda (a b)
+                               (let ((pa (chain-path (car a) (trow-number (cdr a))))
+                                     (pb (chain-path (car b) (trow-number (cdr b)))))
+                                 (loop for x in pa for y in pb
+                                       unless (eql x y) return (< x y)
+                                       finally (return (< (length pa) (length pb))))))))
+        (shown '())
+        (rows '()))
+    (dolist (entry sorted (nreverse rows))
+      (destructuring-bind (chain . row) entry
+        (loop for parent in chain
+              for depth from 0
+              unless (member (first parent) shown)
+                do (push (first parent) shown)
+                   (push (parent-trow (trow-forge row) parent depth) rows))
+        (setf (trow-depth row) (length chain))
+        (unless (member (trow-number row) shown)
+          (push (trow-number row) shown)
+          (push row rows))))))
+
+(defun issues-rows (board)
+  (item-rows board (issues-groups board)))
+
+(defun type-letter (type)
+  (cond ((null type) "·") ((epic-p type) "E") (t (subseq type 0 1))))
+
+(defun type-sgr (type)
+  (cond ((epic-p type) "1;35") ((equal type "Feature") "36") ((equal type "Bug") "31") (t "34")))
+
+(defun issue-flag-spans (issue prs)
+  "A hint for ISSUE: ⚑ when it is open and every PR that closes it is merged."
+  (and (equal (issue-chain-state issue) "OPEN") prs
+       (every (lambda (pr) (equal (pr-info-state pr) "MERGED")) prs)
+       (list (cons "⚑ all merged " "33"))))
+
+(defun issue-line (row cols selected)
+  (let* ((parent (eq (trow-kind row) :parent))
+         (info (trow-info row)))
+    (multiple-value-bind (state done total prs)
+        (if parent
+            (values (sixth info) (fourth info) (fifth info) '())
+            (values (issue-chain-state info) (issue-chain-done info) (issue-chain-total info)
+                    (mapcar #'freshest-pr (issue-chain-prs info))))
+      (let ((closed (equal state "CLOSED")))
+        (columns cols selected (trow-prefix row)
+                 (list (cons (list (cons (type-letter (trow-type row)) (type-sgr (trow-type row)))) 1)
+                       (cons (list (ref-span (trow-number row) (trow-url row) (if parent "2" "1"))) 6)
+                       (cons (list (cond ((null state) (cons "" nil))
+                                         (closed (cons "✔" "35"))
+                                         (t (cons "●" "32"))))
+                             1)
+                       (cons (list (cons (if (and total (plusp total)) (format nil "~D/~D" (or done 0) total) "")
+                                         "2"))
+                             5))
+                 (list (cons (one-line (trow-title row) 300) (cond (closed "2;9") (parent "2"))))
+                 (append (and (not parent) (issue-flag-spans info prs))
+                         (pr-list-spans prs)
+                         (agent-spans row))
+                 (max 24 (floor cols 4)))))))
+
+(defun issues-info (board)
+  (let* ((hosts (tree-hosts board))
+         (errors (remove nil (mapcar (lambda (host) (nth-value 1 (issue-chains-of host))) hosts)))
+         (loading (some (lambda (host) (null (cache-get *issue-chains* host))) hosts)))
+    (github-info board (cond (errors (format nil "issues: ~A" (first errors)))
+                             (loading "loading issues…")))))
+
+;;; Reviews
+
+(defun viewer-review (pr viewer)
+  "Your latest review of PR: its state and when, or NIL."
+  (let ((state (cdr (assoc viewer (pr-info-reviews pr) :test #'string-equal)))
+        (at (cdr (assoc viewer (pr-info-reviewed-at pr) :test #'string-equal))))
+    (and state (values state at))))
+
+(defun your-review-spans (pr viewer)
+  "What you did about PR: nothing yet, or your review and whether commits came after it."
+  (multiple-value-bind (state at) (viewer-review pr viewer)
+    (let ((newer (and at (pr-info-commit-at pr) (string> (pr-info-commit-at pr) at))))
+      (append
+       (list (cond ((null state) (cons "new" "1;33"))
+                   ((equal state "APPROVED") (cons "✔ approved" "32"))
+                   ((equal state "CHANGES_REQUESTED") (cons "✎ changes" "31"))
+                   (t (cons "💬 commented" "2"))))
+       (and newer (list (cons " +commits" "33")))))))
+
+(defun size-span (pr)
+  (if (pr-info-additions pr)
+      (cons (format nil "+~D −~D" (pr-info-additions pr) (or (pr-info-deletions pr) 0)) "2")
+      (cons "" nil)))
+
+(defun reviews-groups (board)
+  "((LABEL KEY TROW ...) ...): review requests, yours then your teams', then
+others' PRs with threads waiting on you."
+  (let ((agents (remove-if #'subagent-p (live-agents board)))
+        (direct '()) (team '()) (threads '()))
+    (dolist (items (gh-work-items board))
+      (let ((viewer (work-items-viewer items)))
+        (flet ((row (pr)
+                 (let ((row (pr-trow board pr (pr-agents agents pr) :kind :review :title (pr-info-title pr))))
+                   (setf (trow-info row) viewer)
+                   row)))
+          (dolist (pr (work-items-reviewing items))
+            (if (member viewer (pr-info-reviewers pr) :test #'string-equal)
+                (push (row pr) direct)
+                (push (row pr) team)))
+          (dolist (pr (work-items-involved items))
+            (unless (or (member (pr-info-number pr) (work-items-reviewing items) :key #'pr-info-number)
+                        (pr-mine-p pr viewer)
+                        (null (waiting-threads pr viewer)))
+              (push (row pr) threads))))))
+    (loop for (label key rows) in (list (list "ASKED OF YOU" (list :gh :direct) direct)
+                                        (list "ASKED OF YOUR TEAMS" (list :gh :team) team)
+                                        (list "THREADS WAITING ON YOU" (list :gh :threads) threads))
+          when rows
+            collect (list* label key (sort rows #'string> :key (lambda (row) (or (pr-info-updated-at (trow-pr row)) "")))))))
+
+(defun reviews-rows (board)
+  (item-rows board (reviews-groups board)))
+
+(defun review-line (row cols selected)
+  (let* ((pr (trow-pr row))
+         (viewer (trow-info row))
+         (team (unless (member viewer (pr-info-reviewers pr) :test #'string-equal)
+                 (format nil "~{~A~^ ~}" (pr-info-review-teams pr)))))
+    (columns cols selected nil
+             (list (cons (list (ref-span (pr-info-number pr) (pr-info-url pr))) 6)
+                   (cons (list (cons (or (pr-info-author pr) "?") "36")) 16)
+                   (cons (list (cons (or team "") "2")) 12)
+                   (cons (list (cons (age-text (pr-info-updated-at pr) (unix-now)) "2")) 4)
+                   (cons (checks-spans pr) 13)
+                   (cons (list (size-span pr)) 12)
+                   (cons (append (list (threads-span pr viewer) (cons " " nil)) (your-review-spans pr viewer)) 22))
+             (list (cons (one-line (pr-info-title pr) 300) nil))
+             (agent-spans row))))
+
+(defun reviews-badge (board)
+  (let ((count (loop for (nil (nil id) . rows) in (reviews-groups board)
+                     when (eq id :direct) sum (length rows))))
+    (and (plusp count) (format nil "~D" count))))
+
+;;; The views and the command
+
+(register-view
+ (make-view :id :prs :label "prs"
+            :doc "your open PRs by what each needs next: review, checks (✗ failed … pending ✓ passed), 💬 threads waiting on you, ⚠ conflicts, age, issue"
+            :rows #'prs-rows :github t :badge #'prs-badge
+            :draw (lambda (board rows cols height now)
+                    (declare (ignore now))
+                    (draw-gh-rows board rows cols height #'pr-line))
+            :info (lambda (board) (github-info board))
+            :bindings *item-bindings*)
+ '*gh-views*)
+
+(register-view
+ (make-view :id :issues :label "issues"
+            :doc "your issues under the epics above them: type, state (● open ✔ closed), sub-issues done, and the PRs that close them; ⚑ an open issue whose PRs are all merged"
+            :rows #'issues-rows :github t :info #'issues-info
+            :draw (lambda (board rows cols height now)
+                    (declare (ignore now))
+                    (draw-gh-rows board rows cols height #'issue-line))
+            :bindings *item-bindings*)
+ '*gh-views*)
+
+(register-view
+ (make-view :id :reviews :label "reviews"
+            :doc "PRs that ask your review, yours then your teams': author, team, age, checks, size, and your last review (+commits: new since); then others' PRs with threads waiting on you"
+            :rows #'reviews-rows :github t :badge #'reviews-badge
+            :draw (lambda (board rows cols height now)
+                    (declare (ignore now))
+                    (draw-gh-rows board rows cols height #'review-line))
+            :info (lambda (board) (github-info board))
+            :bindings *item-bindings*)
+ '*gh-views*)
+
+(defun cwd-github-host ()
+  "The host of the origin of the repository the client runs in, when gh knows it."
+  (let* ((url (git (namestring *default-pathname-defaults*) "remote" "get-url" *remote*))
+         (forge (and url (parse-forge (trim url)))))
+    (and forge (gh-host-p (first forge)) (first forge))))
+
+(defun gh-status-hosts ()
+  "The config's :github-hosts, else the host of the repository here, else NIL
+for those of the agents."
+  (or (agents-option :github-hosts nil)
+      (let ((host (cwd-github-host))) (and host (list host)))))
+
+(defcommand gh-status (&rest args)
+  "Your GitHub work at a glance: your PRs, your issues under their epics, and
+the reviews asked of you, with the agents on each.
+usage: gh-status [[-v|--view] prs|issues|reviews]
+
+Tab and Shift-Tab or a digit switch views, / filters, enter jumps to an
+item's agent or opens it, o opens it on GitHub, s starts an agent on it, z
+folds a group, R fetches again and ? lists every key. Hosts come from the
+config's :github-hosts in ~/.config/tool-server/agents.sexp, else from the
+repository you run it in, else from the agents'."
+  (let* ((names (remove-if (lambda (arg) (member arg '("-v" "--view") :test #'string=)) args))
+         (view (first names)))
+    (when (rest names) (fail "usage: gh-status [[-v|--view] prs|issues|reviews]"))
+    (let ((id (if view
+                  (or (find view (view-ids '*gh-views*) :test #'string-equal)
+                      (fail "no view ~A; there are ~{~(~A~)~^, ~}" view (view-ids '*gh-views*)))
+                  :prs)))
+      (ensure-scanner)
+      (agents-ui id :views '*gh-views* :title "gh-status" :hosts (gh-status-hosts)
+                    :folded '((:gh :draft))))))

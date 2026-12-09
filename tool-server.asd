@@ -26,12 +26,14 @@
                              (:file "grit-ui")
                              (:file "grit-ai")
                              (:file "agents")
+                             (:file "github")
                              (:file "agents-usage")
                              (:file "agents-github")
                              (:file "agents-notify")
                              (:file "agents-zellij")
                              (:file "agents-ui")
                              (:file "agents-views")
+                             (:file "gh-status")
                              (:file "agents-mcp")))))
 
 (defsystem "tool-server/tests"

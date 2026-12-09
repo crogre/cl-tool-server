@@ -14,7 +14,7 @@
    #:parse-json #:jget #:json-string #:write-json #:to-json
    ;; Terminal
    #:with-terminal #:terminal-size #:terminal-write #:terminal-flush #:read-key
-   #:terminal-closed #:display-width #:fit-to-width #:fit-spans-to-width
+   #:terminal-closed #:display-width #:fit-to-width #:fit-spans-to-width #:link-style
    #:terminal-suspend #:terminal-resume #:run-on-terminal
    ;; Server
    #:start #:stop #:serve #:detach-from-terminal #:default-socket-path #:server-socket-path

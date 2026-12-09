@@ -335,6 +335,8 @@
   (check (= (display-width "⠋") 1) "braille spinner")
   (check (= (display-width "●◐◆◌○") 5))
   (check (= (display-width "✅") 2))
+  (check (= (display-width "✔✓✗✎⚠") 5) "dingbats without emoji presentation are narrow")
+  (check (= (display-width "⚡⭐❌") 6))
   (check (= (display-width "💩") 2)))
 
 (defrecord (live-record (:conc-name lr-)) a)
@@ -892,3 +894,109 @@ subagents' rows afterwards."
       (check (member "done" (jget (mcp "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}")
                                   "result" "tools" 0 "inputSchema" "properties" "kind" "enum")
                      :test #'equal)))))
+
+;;; gh-status
+
+(deftest check-counts-and-review-teams
+  (let ((pr (call "parse-pr-info"
+                  (parse-json "{\"number\":7,\"reviewDecision\":null,
+                     \"commits\":{\"nodes\":[{\"commit\":{\"committedDate\":\"2026-12-02T00:00:00Z\",
+                       \"statusCheckRollup\":{\"state\":\"PENDING\",\"contexts\":{
+                         \"checkRunCountsByState\":[{\"state\":\"SUCCESS\",\"count\":30},{\"state\":\"NEUTRAL\",\"count\":1},
+                           {\"state\":\"FAILURE\",\"count\":2},{\"state\":\"IN_PROGRESS\",\"count\":3},{\"state\":\"SKIPPED\",\"count\":4}],
+                         \"statusContextCountsByState\":[{\"state\":\"PENDING\",\"count\":1}]}}}}]},
+                     \"reviewRequests\":{\"nodes\":[{\"requestedReviewer\":{\"login\":\"ann\"}},{\"requestedReviewer\":{\"name\":\"Build Team\"}}]},
+                     \"latestReviews\":{\"nodes\":[{\"author\":{\"login\":\"bob\"},\"state\":\"APPROVED\",\"submittedAt\":\"2026-12-01T00:00:00Z\"}]}}")
+                  '("forge.invalid" "acme" "api") 0)))
+    (check (equal (call "pr-info-check-counts" pr) '(:passed 31 :failed 2 :pending 4 :skipped 4)))
+    (check (equal (call "pr-info-reviewers" pr) '("ann" "Build Team")))
+    (check (equal (call "pr-info-review-teams" pr) '("Build Team")))
+    (check (call "pr-approved-p" pr) "approved, where the branch requires no review")
+    (check (eq (call "focus-group-of" pr "me") :merge))
+    (check (equal (call "pr-info-reviewed-at" pr) '(("bob" . "2026-12-01T00:00:00Z"))))
+    (check (search "+commits" (format nil "~{~A~}" (mapcar #'car (call "your-review-spans" pr "bob"))))
+           "a commit came after bob's review")
+    (check (equal (mapcar #'car (call "checks-spans" pr)) '("✗2 " "…4 " "✓31")) "failures first"))
+  (check (null (call "parse-check-counts" (parse-json "{\"checkRunCountsByState\":[{\"state\":\"SUCCESS\",\"count\":0}]}")))
+         "no checks at all"))
+
+(defparameter *issues-reply*
+  "{\"assigned\":{\"nodes\":[
+     {\"number\":10,\"title\":\"Task\",\"state\":\"OPEN\",\"url\":\"u10\",\"issueType\":{\"name\":\"Task\"},
+      \"repository\":{\"nameWithOwner\":\"acme/api\"},
+      \"closedByPullRequestsReferences\":{\"nodes\":[{\"number\":5,\"state\":\"MERGED\",\"isDraft\":false,\"url\":\"p5\",\"repository\":{\"nameWithOwner\":\"acme/api\"}}]},
+      \"parent\":{\"number\":2,\"title\":\"Feature\",\"state\":\"OPEN\",\"issueType\":{\"name\":\"Feature\"},
+                  \"parent\":{\"number\":1,\"title\":\"Epic\",\"state\":\"OPEN\",\"issueType\":{\"name\":\"Epic\"},
+                              \"subIssuesSummary\":{\"total\":4,\"completed\":1}}}}]},
+   \"closed\":{\"nodes\":[
+     {\"number\":11,\"title\":\"Done in an open epic\",\"state\":\"CLOSED\",\"issueType\":{\"name\":\"Task\"},
+      \"repository\":{\"nameWithOwner\":\"acme/api\"},
+      \"parent\":{\"number\":2,\"title\":\"Feature\",\"state\":\"OPEN\",\"issueType\":{\"name\":\"Feature\"},
+                  \"parent\":{\"number\":1,\"title\":\"Epic\",\"state\":\"OPEN\",\"issueType\":{\"name\":\"Epic\"},
+                              \"subIssuesSummary\":{\"total\":4,\"completed\":1}}}},
+     {\"number\":12,\"title\":\"Done in a closed epic\",\"state\":\"CLOSED\",\"issueType\":{\"name\":\"Task\"},
+      \"repository\":{\"nameWithOwner\":\"acme/api\"},
+      \"parent\":{\"number\":3,\"title\":\"Old epic\",\"state\":\"CLOSED\",\"issueType\":{\"name\":\"Epic\"}}},
+     {\"number\":13,\"title\":\"Closed epic\",\"state\":\"CLOSED\",\"issueType\":{\"name\":\"Epic\"},
+      \"repository\":{\"nameWithOwner\":\"acme/api\"}},
+     {\"number\":14,\"title\":\"Closed, no epic\",\"state\":\"CLOSED\",\"repository\":{\"nameWithOwner\":\"acme/api\"}}]}}")
+
+(deftest issues-under-open-epics
+  (let* ((host "issues.invalid")
+         (cache (symbol-value (u "*issue-chains*")))
+         (entries (call "parse-issue-chains" (parse-json *issues-reply*) host))
+         (issue (cdr (first entries))))
+    (check (= (length entries) 5))
+    (check (equal (call "issue-chain-state" issue) "OPEN"))
+    (check (equal (mapcar (lambda (pr) (list (call "pr-info-number" pr) (call "pr-info-state" pr)))
+                          (call "issue-chain-prs" issue))
+                  '((5 "MERGED"))))
+    (check (equal (mapcar #'first (call "issue-chain-chain" issue)) '(1 2)) "topmost first")
+    (check (equal (sixth (first (call "issue-chain-chain" issue))) "OPEN"))
+    (check (call "issue-flag-spans" issue (call "issue-chain-prs" issue)) "open, its only PR merged")
+    (unwind-protect
+         (progn
+           (cache-put cache host (list* 0 nil entries))
+           (let* ((board (call "make-board" :views (u "*gh-views*") :hosts (list host)))
+                  (groups (call "issues-groups" board)))
+             (check (equal (mapcar #'second groups) (list (list :epic "issues.invalid/acme/api" 1)))
+                    "closed epics, and closed issues without an open epic, are left out")
+             (check (equal (mapcar (lambda (row) (list (call "trow-kind" row) (call "trow-number" row) (call "trow-depth" row)))
+                                   (cddr (first groups)))
+                           '((:parent 2 0) (:issue 10 1) (:issue 11 1)))
+                    "the feature between shows once, its tasks under it")
+             (check (search "1/4 done" (first (first groups))))
+             (let* ((rows (call "issues-rows" board))
+                    (lines (call "draw-gh-rows" board rows 100 (length rows) (u "issue-line"))))
+               (check (equal (remove-duplicates (mapcar (lambda (line) (display-width (strip-escapes line))) lines))
+                             '(100))
+                      "every line fills the width")
+               (check (search "✔" (strip-escapes (fourth lines))) "the closed task is marked"))))
+      (cache-remove cache host))))
+
+(defun strip-escapes (string)
+  "STRING without SGR and OSC 8 sequences."
+  (with-output-to-string (out)
+    (let ((i 0) (n (length string)))
+      (loop while (< i n)
+            do (let ((char (char string i)))
+                 (cond ((and (char= char #\Esc) (< (1+ i) n) (char= (char string (1+ i)) #\[))
+                        (setf i (1+ (position #\m string :start i))))
+                       ((and (char= char #\Esc) (< (1+ i) n) (char= (char string (1+ i)) #\]))
+                        (setf i (+ 2 (search (coerce '(#\Esc #\\) 'string) string :start2 i))))
+                       (t (write-char char out) (incf i))))))))
+
+(deftest links-take-no-columns
+  (let ((line (fit-spans-to-width (list (cons "#42" (link-style "1" "https://x/42")) (cons " t" nil)) 8)))
+    (check (search (format nil "~C]8;;https://x/42~C\\#42~C]8;;~C\\" #\Esc #\Esc #\Esc #\Esc) line))
+    (check (equal (strip-escapes line) "#42 t   "))))
+
+(deftest gh-views-are-their-own
+  (check (equal (call "view-ids" (u "*gh-views*")) '(:prs :issues :reviews)))
+  (check (not (member :prs (call "view-ids"))) "the agents board keeps its views")
+  (let ((board (call "make-board" :view :prs :views (u "*gh-views*") :title "gh-status")))
+    (call "board-key" board :tab '())
+    (check (eq (call "bd-view" board) :issues))
+    (call "board-key" board #\3 '())
+    (check (eq (call "bd-view" board) :reviews))
+    (check (search "gh-status" (format nil "~{~A~}" (mapcar #'car (call "view-bar" board 120)))))))
