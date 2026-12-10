@@ -95,7 +95,8 @@ first pass after a start only takes note, so a restart does not replay."
                  (not (member (pr-info-checks old) '("FAILURE" "ERROR") :test #'equal)))
         (push "CI failed" news))
       (when (and (equal (pr-info-mergeable new) "CONFLICTING")
-                 (not (equal (pr-info-mergeable old) "CONFLICTING")))
+                 (not (pr-info-draft new))   ; a draft's conflicts can wait
+                 (not (member (pr-info-mergeable old) '("CONFLICTING" "UNKNOWN" nil) :test #'equal)))
         (push "has conflicts" news)))
     (nreverse news)))
 

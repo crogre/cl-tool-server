@@ -374,14 +374,25 @@ above each, with the fields of VARIANT, an entry of *CHAIN-VARIANTS*."
                                          for j from 0
                                          for node = (jget repo (format nil "p~D" j))
                                          when node
-                                           do (cache-put *pr-details* (cons (forge-key forge) number)
-                                                         (parse-pr-info node forge now)))))))))
+                                           do (let ((key (cons (forge-key forge) number)))
+                                                (cache-put *pr-details* key
+                                                           (first (keep-known-mergeable
+                                                                   (list (parse-pr-info node forge now))
+                                                                   (remove nil (list (cache-get *pr-details* key))))))))))))))
 
 (declaim (ftype function pr-news notify-pr-news thread-news))
 
 (defun work-items-prs (items)
   (append (work-items-authored items) (work-items-assigned items) (work-items-reviewing items)
           (work-items-involved items)))
+
+(defun keep-known-mergeable (prs old-prs)
+  "Give each of PRS whose mergeability GitHub has not worked out yet (UNKNOWN,
+as after every push to the base branch) what OLD-PRS last said of it."
+  (dolist (pr prs prs)
+    (when (member (pr-info-mergeable pr) '(nil "UNKNOWN") :test #'equal)
+      (let ((before (find (pr-cache-key pr) old-prs :key #'pr-cache-key :test #'equal)))
+        (when before (setf (pr-info-mergeable pr) (pr-info-mergeable before)))))))
 
 (defun work-items-yours (items)
   "The open PRs you wrote, then those of others assigned to you."
@@ -397,6 +408,7 @@ above each, with the fields of VARIANT, an entry of *CHAIN-VARIANTS*."
           (let ((items (parse-work-items data host now))
                 (old (cache-get *work-items* host)))
             (when old
+              (keep-known-mergeable (work-items-prs items) (work-items-prs old))
               (when (intersection involved-failed '("commented" "reviewed") :test #'equal)
                 (setf (work-items-involved items) (work-items-involved old)))
               (when (member "assignedPrs" involved-failed :test #'equal)

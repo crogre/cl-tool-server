@@ -1079,3 +1079,13 @@ subagents' rows afterwards."
     (check (call "pr-mine-p" assigned "me") "assigned to you is yours")
     (check (not (call "pr-mine-p" assigned "bob")))
     (check (member 2 (mapcar (u "pr-info-number") (call "work-items-prs" items))) "its threads are fetched too")))
+
+(deftest conflicts-are-news-once
+  (flet ((pr (mergeable &rest initargs)
+           (apply (u "make-pr-info") :number 1 :forge '("forge.invalid" "acme" "api") :mergeable mergeable initargs)))
+    (check (equal (call "pr-news" (pr "MERGEABLE") (pr "CONFLICTING") "me") '("has conflicts")))
+    (check (null (call "pr-news" (pr "UNKNOWN") (pr "CONFLICTING") "me")) "GitHub had not worked it out yet")
+    (check (null (call "pr-news" (pr "MERGEABLE") (pr "CONFLICTING" :draft t) "me")) "a draft's conflicts can wait")
+    (let ((new (list (pr "UNKNOWN"))))
+      (call "keep-known-mergeable" new (list (pr "CONFLICTING")))
+      (check (equal (call "pr-info-mergeable" (first new)) "CONFLICTING") "UNKNOWN keeps what was known"))))
