@@ -31,6 +31,14 @@
 (defun ref-span (number url &optional (sgr "1"))
   (link (format nil "#~D" number) sgr url))
 
+(defun pr-ref-span (pr)
+  "PR's number as a link, dim for a draft."
+  (ref-span (pr-info-number pr) (pr-info-url pr) (if (pr-info-draft pr) "2" "1")))
+
+(defun title-span (pr)
+  "PR's title, dim for a draft."
+  (cons (one-line (pr-info-title pr) 300) (and (pr-info-draft pr) "2")))
+
 (defun age-text (iso now)
   (let ((then (and iso (iso-8601-seconds iso))))
     (if then (short-age (max 0 (- now then))) "")))
@@ -57,7 +65,8 @@ approvals it still lacks), asked of whom, or nobody."
   "One character for how far PR is with the approvals its rules ask for:
 ○ none, ◔ ◑ ◕ part of the way, ● all; blank while unknown."
   (multiple-value-bind (have need) (pr-approvals pr)
-    (cond ((or (null need) (zerop need)) (cons " " nil))
+    (cond ((pr-info-draft pr) (cons "◌" "2"))
+          ((or (null need) (zerop need)) (cons " " nil))
           ((>= have need) (cons "●" "32"))
           ((zerop have) (cons "○" "33"))
           (t (let ((part (/ have need)))
@@ -183,7 +192,7 @@ row, the width and whether it is selected."
          (now (unix-now))
          (issue (first (pr-info-closing pr))))
     (columns cols selected nil
-             (list (cons (list (ref-span (pr-info-number pr) (pr-info-url pr))) 6)
+             (list (cons (list (pr-ref-span pr)) 6)
                    (cons (list (approval-span pr)) 1)
                    (cons (review-spans pr) 26)
                    (cons (checks-spans pr) 13)
@@ -198,7 +207,7 @@ row, the width and whether it is selected."
                              ""
                              (format nil "@~A " (pr-info-author pr)))
                          "36")
-                   (cons (one-line (pr-info-title pr) 300) nil))
+                   (title-span pr))
              (agent-spans row))))
 
 (defun prs-badge (board)
@@ -393,7 +402,7 @@ issues between it and the root, those shown once, in the order of their numbers.
   "((LABEL KEY TROW ...) ...): review requests, yours then your teams', then
 others' PRs with threads waiting on you."
   (let ((agents (remove-if #'subagent-p (live-agents board)))
-        (direct '()) (team '()) (threads '()))
+        (direct '()) (team '()) (drafts '()) (threads '()))
     (dolist (items (gh-work-items board))
       (let ((viewer (work-items-viewer items)))
         (flet ((row (pr)
@@ -401,9 +410,9 @@ others' PRs with threads waiting on you."
                    (setf (trow-info row) viewer)
                    row)))
           (dolist (pr (work-items-reviewing items))
-            (if (member viewer (pr-info-reviewers pr) :test #'string-equal)
-                (push (row pr) direct)
-                (push (row pr) team)))
+            (cond ((pr-info-draft pr) (push (row pr) drafts))
+                  ((member viewer (pr-info-reviewers pr) :test #'string-equal) (push (row pr) direct))
+                  (t (push (row pr) team))))
           (dolist (pr (work-items-involved items))
             (unless (or (member (pr-info-number pr) (work-items-reviewing items) :key #'pr-info-number)
                         (pr-mine-p pr viewer)
@@ -411,7 +420,8 @@ others' PRs with threads waiting on you."
               (push (row pr) threads))))))
     (loop for (label key rows) in (list (list "ASKED OF YOU" (list :gh :direct) direct)
                                         (list "ASKED OF YOUR TEAMS" (list :gh :team) team)
-                                        (list "THREADS WAITING ON YOU" (list :gh :threads) threads))
+                                        (list "THREADS WAITING ON YOU" (list :gh :threads) threads)
+                                        (list "DRAFTS ASKING YOUR REVIEW" (list :gh :review-drafts) drafts))
           when rows
             collect (list* label key (sort rows #'string> :key (lambda (row) (or (pr-info-updated-at (trow-pr row)) "")))))))
 
@@ -424,15 +434,15 @@ others' PRs with threads waiting on you."
          (team (unless (member viewer (pr-info-reviewers pr) :test #'string-equal)
                  (format nil "~{~A~^ ~}" (pr-info-review-teams pr)))))
     (columns cols selected nil
-             (list (cons (list (ref-span (pr-info-number pr) (pr-info-url pr))) 6)
+             (list (cons (list (pr-ref-span pr)) 6)
                    (cons (list (approval-span pr)) 1)
-                   (cons (list (cons (or (pr-info-author pr) "?") "36")) 16)
+                   (cons (list (cons (or (pr-info-author pr) "?") (if (pr-info-draft pr) "2" "36"))) 16)
                    (cons (list (cons (or team "") "2")) 12)
                    (cons (list (cons (age-text (pr-info-updated-at pr) (unix-now)) "2")) 4)
                    (cons (checks-spans pr) 13)
                    (cons (list (size-span pr)) 12)
                    (cons (append (list (threads-span pr viewer) (cons " " nil)) (your-review-spans pr viewer)) 22))
-             (list (cons (one-line (pr-info-title pr) 300) nil))
+             (list (title-span pr))
              (agent-spans row))))
 
 (defun reviews-badge (board)
@@ -465,7 +475,7 @@ others' PRs with threads waiting on you."
 
 (register-view
  (make-view :id :reviews :label "reviews"
-            :doc "PRs that ask your review, yours then your teams': approvals (○ ◔ ◑ ◕ ●; needed: your approval would count for a team still missing), author, team, age, checks, size, and your last review (+commits: new since); then others' PRs with threads waiting on you"
+            :doc "PRs that ask your review, yours then your teams', drafts (◌, dim) last and folded: approvals (○ ◔ ◑ ◕ ●; needed: your approval would count for a team still missing), author, team, age, checks, size, and your last review (+commits: new since); then others' PRs with threads waiting on you"
             :rows #'reviews-rows :github t :badge #'reviews-badge
             :draw (lambda (board rows cols height now)
                     (declare (ignore now))
@@ -505,4 +515,4 @@ repository you run it in, else from the agents'."
                   :prs)))
       (ensure-scanner)
       (agents-ui id :views '*gh-views* :title "gh-status" :hosts (gh-status-hosts)
-                    :folded '((:gh :draft))))))
+                    :folded '((:gh :draft) (:gh :review-drafts))))))

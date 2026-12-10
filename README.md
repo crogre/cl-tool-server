@@ -145,7 +145,10 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
     teams', with their approvals, author, team, checks, size and your last
     review (`+commits` when commits came after it, `needed` when your
     approval would count for a team the PR still lacks), then others' PRs
-    with threads that wait on your reply.
+    with threads that wait on your reply. Drafts that ask your review wait
+    in a folded group of their own at the end.
+
+  In every view a draft is marked ◌ and drawn dim.
 
   GitHub's API does not say how many approvals a PR still needs, so it is
   worked out from the base branch's rulesets: the approvals asked of anyone,

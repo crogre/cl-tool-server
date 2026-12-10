@@ -1089,3 +1089,22 @@ subagents' rows afterwards."
     (let ((new (list (pr "UNKNOWN"))))
       (call "keep-known-mergeable" new (list (pr "CONFLICTING")))
       (check (equal (call "pr-info-mergeable" (first new)) "CONFLICTING") "UNKNOWN keeps what was known"))))
+
+(deftest draft-review-requests-wait-apart
+  (let* ((host "drafts.invalid")
+         (forge (list host "acme" "api"))
+         (pr (lambda (number draft)
+               (call "make-pr-info" :number number :forge forge :draft draft :author "bob" :title "t"
+                                    :reviewers '("me") :updated-at "2026-12-01T00:00:00Z")))
+         (cache (symbol-value (u "*work-items*"))))
+    (unwind-protect
+         (progn
+           (cache-put cache host (call "make-work-items" :viewer "me" :reviewing (list (funcall pr 1 nil) (funcall pr 2 t))))
+           (let ((groups (call "reviews-groups" (call "make-board" :views (u "*gh-views*") :hosts (list host)))))
+             (check (equal (mapcar (lambda (group) (list (second group) (mapcar (u "trow-number") (cddr group)))) groups)
+                           '(((:gh :direct) (1)) ((:gh :review-drafts) (2))))
+                    "the draft waits in its own group, last")))
+      (cache-remove cache host))
+    (check (equal (call "approval-span" (funcall pr 3 t)) '("◌" . "2")))
+    (check (equal (cdr (call "title-span" (funcall pr 3 t))) "2") "a draft's title is dim")
+    (check (null (cdr (call "title-span" (funcall pr 3 nil)))))))
