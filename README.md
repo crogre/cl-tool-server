@@ -129,8 +129,10 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   other terminals open on a click.
   - **prs** groups your open PRs by what each needs next: reply to
     reviewers, make requested changes, fix CI, resolve conflicts, merge, wait
-    on reviewers, and drafts (folded). Each line shows the review (✔
-    approved, ✎ changes requested, ? asked of whom), the checks as counts
+    on reviewers, and drafts (folded). Each line shows how far the PR is
+    with the approvals its branch's rules ask for (○ none, ◔ ◑ ◕ part of
+    the way, ● all), the review (✔ approved by, ✎ changes requested, ?
+    asked of whom, or the teams whose approval it still needs), the checks as counts
     (✗ failed, … pending, ✓ passed), 💬 threads waiting on your reply, ⚠
     conflicts, the age and the issue the PR closes.
   - **issues** puts your issues under the epics above them, with each one's
@@ -139,9 +141,17 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
     epic nearest above it is open. ⚑ marks an open issue whose PRs are all
     merged.
   - **reviews** lists the PRs that ask your review, yours before your
-    teams', with their author, team, checks, size and your last review
-    (`+commits` when commits came after it), then others' PRs with threads
-    that wait on your reply.
+    teams', with their approvals, author, team, checks, size and your last
+    review (`+commits` when commits came after it, `needed` when your
+    approval would count for a team the PR still lacks), then others' PRs
+    with threads that wait on your reply.
+
+  GitHub's API does not say how many approvals a PR still needs, so it is
+  worked out from the base branch's rulesets: the approvals asked of anyone,
+  and those asked of a team when the PR changes files that match the rule's
+  patterns. One approval can count for both. The rules are fetched over REST
+  hourly, the teams' members every six hours, and a PR's changed files when
+  its head commit moves. A PR is ready to merge once it has them all.
 
   Enter jumps to an item's agent or opens it, `o` opens it, `s` starts an
   agent on it, `/` filters, `R` fetches again and `?` lists the keys. Its

@@ -1000,3 +1000,66 @@ subagents' rows afterwards."
     (call "board-key" board #\3 '())
     (check (eq (call "bd-view" board) :reviews))
     (check (search "gh-status" (format nil "~{~A~}" (mapcar #'car (call "view-bar" board 120)))))))
+
+(deftest ruleset-globs
+  (flet ((m (pattern path) (call "glob-match-p" pattern path)))
+    (check (m "**/BUILD.bazel" "BUILD.bazel") "**/ spans no directory too")
+    (check (m "**/BUILD.bazel" "a/b/BUILD.bazel"))
+    (check (not (m "**/BUILD.bazel" "a/BUILD.bazel.lock")))
+    (check (m "**/*.bzl" "bazel/clang_tidy/clang_tidy.bzl"))
+    (check (m "bazel/**/*" "bazel/x/y.txt"))
+    (check (not (m "bazel/**/*" "src/bazel/x")))
+    (check (m "iac*/**/*" "iac-internal/main.tf"))
+    (check (m "MODULE.bazel" "MODULE.bazel"))
+    (check (not (m "MODULE.bazel" "sub/MODULE.bazel")) "a pattern without a slash is the root's")
+    (check (not (m "*.md" "docs/a.md")) "* stays within a directory")
+    (check (m "docker.s?" "docker.sh"))))
+
+(deftest approvals-from-rules
+  (let* ((host "rules.invalid")
+         (forge (list host "acme" "api"))
+         (key (call "forge-key" forge))
+         (rules (call "parse-branch-rules"
+                      (parse-json "[{\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":1}},
+                                    {\"type\":\"deletion\"},
+                                    {\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":1,
+                                      \"required_reviewers\":[{\"minimum_approvals\":1,\"file_patterns\":[\"MODULE.bazel\",\"**/BUILD.bazel\"],
+                                                               \"reviewer\":{\"id\":7,\"type\":\"Team\"}}]}}]")
+                      100))
+         (pr (lambda (number &rest reviews)
+               (call "make-pr-info" :number number :forge forge :base-ref "main" :author "me" :head-oid "abc"
+                                    :reviews (mapcar (lambda (who) (cons who "APPROVED")) reviews))))
+         (caches (list (symbol-value (u "*branch-rules*")) (symbol-value (u "*team-members*"))
+                       (symbol-value (u "*pr-files*")))))
+    (check (= (call "branch-rules-count" rules) 1))
+    (check (equal (mapcar (u "review-rule-team-id") (call "branch-rules-rules" rules)) '(7)))
+    (unwind-protect
+         (progn
+           (cache-put (first caches) (cons key "main") rules)
+           (cache-put (second caches) (cons host 7) (list* 100 "Build Team" '("ann" "bob")))
+           (cache-put (third caches) (cons key 1) (list "abc" "cpp/BUILD.bazel" "README.md"))
+           (cache-put (third caches) (cons key 2) (list "abc" "README.md"))
+           (let ((outsider (funcall pr 1 "carl")))
+             (check (equal (multiple-value-list (call "pr-approvals" outsider)) '(1 2 ("Build Team")))
+                    "a BUILD.bazel needs the team besides anyone")
+             (check (not (call "pr-ready-p" outsider)))
+             (check (eq (call "focus-group-of" outsider "me") :waiting) "not ready to merge")
+             (check (equal (car (call "approval-span" outsider)) "◑"))
+             (check (equal (call "approval-detail" outsider) "needs Build Team"))
+             (check (equal (mapcar #'car (call "review-spans" outsider)) '("needs Build Team" " ✔ carl"))
+                    "what is missing first, then who approved")
+             (check (call "needs-approval-of-p" outsider "ann"))
+             (check (not (call "needs-approval-of-p" outsider "carl"))))
+           (let ((member (funcall pr 1 "ann")))
+             (check (equal (multiple-value-list (call "pr-approvals" member)) '(2 2 nil)) "one approval meets both")
+             (check (eq (call "focus-group-of" member "me") :merge))
+             (check (equal (car (call "approval-span" member)) "●")))
+           (check (equal (multiple-value-list (call "pr-approvals" (funcall pr 2))) '(0 1 nil))
+                  "no Bazel files: anyone's approval will do")
+           (check (equal (car (call "approval-span" (funcall pr 2))) "○"))
+           (check (null (call "pr-approvals" (funcall pr 3 "ann"))) "files not fetched yet")
+           (check (= (call "pr-approvals" (funcall pr 1 "me")) 0) "the author's own approval counts for nothing"))
+      (cache-remove (first caches) (cons key "main"))
+      (cache-remove (second caches) (cons host 7))
+      (cache-remove (third caches) (cons key 1))
+      (cache-remove (third caches) (cons key 2)))))

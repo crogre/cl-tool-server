@@ -31,7 +31,8 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
   check-counts  ; (:passed N :failed N :pending N :skipped N) of the last commit, or NIL
   additions deletions
   commit-at     ; when the last commit was made, ISO 8601
-  reviewed-at)  ; ((LOGIN . ISO-8601) ...), when each reviewer's latest review came
+  reviewed-at   ; ((LOGIN . ISO-8601) ...), when each reviewer's latest review came
+  head-oid)     ; the commit the PR's branch points at
 
 (defrecord issue-info number title url forge linked-branches)
 
@@ -63,10 +64,26 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
 (defcache *issue-chains* "Host -> (FETCHED ERROR . ((FORGE-KEY . NUMBER) . ISSUE-CHAIN) ...).")
 (defcache *gh-notifications* "Host -> (CHECKED-AT LAST-MODIFIED INTERVAL NEWEST).")
 
+;;; What a PR needs to merge, as far as reviews go. A branch's rulesets ask
+;;; for COUNT approvals from anyone, and per-path rules for approvals from a
+;;; team when the PR changes files that match their patterns. GitHub's API
+;;; says nothing of how far a PR has come, so it is worked out from the
+;;; rules, the teams' members and the PR's files.
+(defrecord review-rule team-id patterns (count 1))
+(defrecord branch-rules fetched error (count 0) (rules '()))
+
+(defparameter *branch-rules-ttl* 3600 "Seconds before a branch's rules are fetched again.")
+(defparameter *team-members-ttl* 21600 "Seconds before a team's members are fetched again.")
+(defparameter *pr-files-batch* 20 "PRs whose changed files are asked for in one request.")
+
+(defcache *branch-rules* "(FORGE-KEY . BRANCH) -> BRANCH-RULES.")
+(defcache *team-members* "(HOST . TEAM-ID) -> (FETCHED NAME . LOGINS).")
+(defcache *pr-files* "(FORGE-KEY . NUMBER) -> (HEAD-OID . PATHS), the files a PR changes.")
+
 ;;; Parsing GitHub's answers (pure, for the tests)
 
 (defparameter *pr-fields*
-  "number title url state isDraft author { login } headRefName baseRefName reviewDecision
+  "number title url state isDraft author { login } headRefName headRefOid baseRefName reviewDecision
    updatedAt mergeable repository { nameWithOwner defaultBranchRef { name } }
    additions deletions
    commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state
@@ -126,6 +143,7 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
    :forge forge :fetched now
    :check-counts (parse-check-counts (jget node "commits" "nodes" 0 "commit" "statusCheckRollup" "contexts"))
    :additions (jget node "additions") :deletions (jget node "deletions")
+   :head-oid (jget node "headRefOid")
    :commit-at (jget node "commits" "nodes" 0 "commit" "committedDate")
    :reviewed-at (loop for review in (jget node "latestReviews" "nodes")
                       when (jget review "submittedAt")
@@ -377,6 +395,7 @@ above each, with the fields of VARIANT, an entry of *CHAIN-VARIANTS*."
                   (when (and before (equal (forge-key (pr-info-forge before)) (forge-key (pr-info-forge pr))))
                     (notify-pr-news pr (pr-news before pr (work-items-viewer items)))))))
             (cache-put *work-items* host items)
+            (fetch-approval-data host (append (work-items-authored items) (work-items-reviewing items)))
             (fetch-threads (stale-thread-prs items now) (work-items-viewer items)
                            (and old (work-items-viewer old) (work-items-authored items))))
           (let ((old (cache-get *work-items* host)))
@@ -540,6 +559,174 @@ work items of HOSTS. Anything already being fetched is skipped."
                 (dolist (host chain-hosts)
                   (fetch-issue-chains (second host))))
            (release (append details hosts notification-hosts chain-hosts))))))))
+
+;;; Approvals: the rules, the teams and the files they turn on
+
+(defun parse-branch-rules (rules now)
+  "BRANCH-RULES from the REST answer RULES of rules/branches/BRANCH."
+  (let ((count 0) (team-rules '()))
+    (dolist (rule rules)
+      (when (equal (jget rule "type") "pull_request")
+        (setf count (max count (or (jget rule "parameters" "required_approving_review_count") 0)))
+        (dolist (required (jget rule "parameters" "required_reviewers"))
+          (when (equal (jget required "reviewer" "type") "Team")
+            (pushnew (make-review-rule :team-id (jget required "reviewer" "id")
+                                       :patterns (jget required "file_patterns")
+                                       :count (or (jget required "minimum_approvals") 1))
+                     team-rules
+                     :test (lambda (a b) (and (eql (review-rule-team-id a) (review-rule-team-id b))
+                                              (equal (review-rule-patterns a) (review-rule-patterns b)))))))))
+    (make-branch-rules :fetched now :count count :rules (nreverse team-rules))))
+
+(defun glob-match-p (pattern path &optional (p 0) (i 0))
+  "Whether PATH matches the fnmatch PATTERN of a ruleset: * and ? stay within a
+directory, **/ spans any number of them and ** anything."
+  (let ((plen (length pattern)) (len (length path)))
+    (cond ((= p plen) (= i len))
+          ((and (< (1+ p) plen) (char= (char pattern p) #\*) (char= (char pattern (1+ p)) #\*))
+           (if (and (< (+ p 2) plen) (char= (char pattern (+ p 2)) #\/))
+               ;; **/ : here, or after any slash from here on
+               (or (glob-match-p pattern path (+ p 3) i)
+                   (loop for j from i below len
+                         thereis (and (char= (char path j) #\/) (glob-match-p pattern path (+ p 3) (1+ j)))))
+               (loop for j from i to len thereis (glob-match-p pattern path (+ p 2) j))))
+          ((char= (char pattern p) #\*)
+           (loop for j from i to len
+                 thereis (glob-match-p pattern path (1+ p) j)
+                 while (and (< j len) (char/= (char path j) #\/))))
+          ((= i len) nil)
+          ((char= (char pattern p) #\?)
+           (and (char/= (char path i) #\/) (glob-match-p pattern path (1+ p) (1+ i))))
+          (t (and (char= (char pattern p) (char path i)) (glob-match-p pattern path (1+ p) (1+ i)))))))
+
+(defun github-rest (host path)
+  "The parsed answer of the REST API at PATH on HOST, and an error message or NIL."
+  (multiple-value-bind (out ok err)
+      (capture-output (list "gh" "api" "--hostname" host path)
+                      :environment (or *client-environment* (sb-ext:posix-environ)))
+    (let ((reply (and (plusp (length out)) (ignore-errors (parse-json out)))))
+      (if ok
+          (values reply nil)
+          (values nil (format nil "~A: ~A" host (trim (or (and (hash-table-p reply) (jget reply "message")) err ""))))))))
+
+(defun pr-files-query (groups)
+  "GraphQL for the changed files of the PRs in GROUPS, ((FORGE NUMBER ...) ...)."
+  (let ((*pr-fields* "headRefOid files(first: 100) { nodes { path } }"))
+    (pr-details-query groups)))
+
+(defun branch-rules-of (forge branch)
+  (and forge branch (cache-get *branch-rules* (cons (forge-key forge) branch))))
+
+(defun fetch-approval-data (host prs)
+  "Fetch what working out PRS' approvals takes, when stale: their branches'
+rules, the teams those name, and the files of PRs that per-path rules may cover."
+  (let ((now (unix-now)))
+    (dolist (base (remove-duplicates (mapcar (lambda (pr) (cons (pr-info-forge pr) (pr-info-base-ref pr))) prs)
+                                     :test #'equal))
+      (destructuring-bind (forge . branch) base
+        (let ((known (branch-rules-of forge branch)))
+          (when (and forge branch (or (null known) (> (- now (branch-rules-fetched known)) *branch-rules-ttl*)))
+            (multiple-value-bind (rules error)
+                (github-rest host (format nil "repos/~A/~A/rules/branches/~A" (second forge) (third forge) branch))
+              (when error (log-message "github: rules of ~A: ~A" branch error))
+              (cache-put *branch-rules* (cons (forge-key forge) branch)
+                         (if error
+                             (let ((old (or known (make-branch-rules))))
+                               (setf (branch-rules-fetched old) now (branch-rules-error old) error)
+                               old)
+                             (parse-branch-rules rules now))))))))
+    (let ((teams (remove-duplicates
+                  (loop for pr in prs
+                        for rules = (branch-rules-of (pr-info-forge pr) (pr-info-base-ref pr))
+                        when rules append (mapcar #'review-rule-team-id (branch-rules-rules rules))))))
+      (dolist (team teams)
+        (let ((known (cache-get *team-members* (cons host team))))
+          (when (or (null known) (> (- now (first known)) *team-members-ttl*))
+            (let ((about (github-rest host (format nil "teams/~D" team)))
+                  (members (github-rest host (format nil "teams/~D/members?per_page=100" team))))
+              (cache-put *team-members* (cons host team)
+                         (list* now (or (jget about "name") (second known) (format nil "team ~D" team))
+                                (if members
+                                    (remove nil (mapcar (lambda (member) (jget member "login")) members))
+                                    (cddr known)))))))))
+    (let ((stale (remove-if-not
+                  (lambda (pr)
+                    (let ((rules (branch-rules-of (pr-info-forge pr) (pr-info-base-ref pr)))
+                          (files (cache-get *pr-files* (pr-cache-key pr))))
+                      (and rules (branch-rules-rules rules)
+                           (or (null files) (not (equal (car files) (pr-info-head-oid pr)))))))
+                  prs)))
+      (loop for batch in (batches stale *pr-files-batch*)
+            for groups = (mapcar (lambda (group) (cons (pr-info-forge (second group)) (mapcar #'pr-info-number (cdr group))))
+                                 (group-by (lambda (pr) (forge-key (pr-info-forge pr))) batch))
+            do (multiple-value-bind (data error) (github-graphql host (pr-files-query groups))
+                 (when error (log-message "github: changed files: ~A" error))
+                 (loop for (forge . numbers) in groups
+                       for i from 0
+                       for repo = (jget data (format nil "r~D" i))
+                       do (loop for number in numbers
+                                for j from 0
+                                for node = (and repo (jget repo (format nil "p~D" j)))
+                                when node
+                                  do (cache-put *pr-files* (cons (forge-key forge) number)
+                                                (cons (jget node "headRefOid")
+                                                      (mapcar (lambda (file) (jget file "path"))
+                                                              (jget node "files" "nodes")))))))))))
+
+(defun team-name (host team-id)
+  (or (second (cache-get *team-members* (cons host team-id))) (format nil "team ~D" team-id)))
+
+(defun team-members (host team-id)
+  "The logins of the team, or :UNKNOWN before they are fetched."
+  (let ((known (cache-get *team-members* (cons host team-id))))
+    (if known (cddr known) :unknown)))
+
+(defun pr-approvals (pr)
+  "How far PR has come with the approvals its branch's rules ask for: the
+approvals it has and needs, as counts of the rules' units, and the names of
+the teams still to approve. NIL while the rules, the files or the teams are
+unknown. One approval can meet the count from anyone and a team's at once."
+  (let* ((forge (pr-info-forge pr))
+         (rules (branch-rules-of forge (pr-info-base-ref pr)))
+         (files (and pr (cache-get *pr-files* (pr-cache-key pr))))
+         (approvers (remove (pr-info-author pr) (reviewers-in pr "APPROVED") :test #'equal)))
+    (when (and rules (null (branch-rules-error rules))
+               (or (null (branch-rules-rules rules)) files))
+      (let ((have (min (branch-rules-count rules) (length approvers)))
+            (need (branch-rules-count rules))
+            (missing '()))
+        (dolist (rule (branch-rules-rules rules))
+          (when (some (lambda (path) (some (lambda (pattern) (glob-match-p pattern path)) (review-rule-patterns rule)))
+                      (cdr files))
+            (let ((members (team-members (first forge) (review-rule-team-id rule))))
+              (when (eq members :unknown) (return-from pr-approvals nil))
+              (let ((got (min (review-rule-count rule)
+                              (count-if (lambda (who) (member who members :test #'string-equal)) approvers))))
+                (incf have got)
+                (incf need (review-rule-count rule))
+                (when (< got (review-rule-count rule))
+                  (pushnew (team-name (first forge) (review-rule-team-id rule)) missing :test #'equal))))))
+        (values have need (nreverse missing))))))
+
+(defun pr-ready-p (pr)
+  "Whether PR has the approvals it needs: as worked out from its rules, else as GitHub or anyone's approval says."
+  (multiple-value-bind (have need) (pr-approvals pr)
+    (if (and need (plusp need))
+        (>= have need)
+        (pr-approved-p pr))))
+
+(defun needs-approval-of-p (pr login)
+  "Whether LOGIN's approval would count toward a team PR still lacks."
+  (multiple-value-bind (have need missing) (pr-approvals pr)
+    (declare (ignore have need))
+    (let* ((forge (pr-info-forge pr))
+           (rules (branch-rules-of forge (pr-info-base-ref pr))))
+      (and missing rules
+           (some (lambda (rule)
+                   (and (member (team-name (first forge) (review-rule-team-id rule)) missing :test #'equal)
+                        (let ((members (team-members (first forge) (review-rule-team-id rule))))
+                          (and (listp members) (member login members :test #'string-equal)))))
+                 (branch-rules-rules rules))))))
 
 ;;; Reading the caches
 

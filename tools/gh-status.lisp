@@ -36,18 +36,37 @@
     (if then (short-age (max 0 (- now then))) "")))
 
 (defun review-spans (pr)
-  "Where PR's review stands: draft, approved, changes requested, asked of whom, or nobody."
+  "Where PR's review stands: draft, changes requested, approved (and what
+approvals it still lacks), asked of whom, or nobody."
   (let ((decision (pr-info-review-decision pr))
         (approved (reviewers-in pr "APPROVED"))
-        (changes (reviewers-in pr "CHANGES_REQUESTED")))
-    (list
-     (cond ((pr-info-draft pr) (cons "◌ draft" "2"))
-           ((or (equal decision "CHANGES_REQUESTED") (and changes (not (equal decision "APPROVED"))))
-            (cons (format nil "✎ ~{~A~^ ~}" (or changes '("changes"))) "31"))
-           ((pr-approved-p pr)
-            (cons (format nil "✔ ~{~A~^ ~}" (or approved '("approved"))) "32"))
-           ((pr-info-reviewers pr) (cons (format nil "? ~{~A~^ ~}" (pr-info-reviewers pr)) "33"))
-           (t (cons "· no review" "2"))))))
+        (changes (reviewers-in pr "CHANGES_REQUESTED"))
+        (lacking (approval-detail pr)))
+    (cond ((pr-info-draft pr) (list (cons "◌ draft" "2")))
+          ((or (equal decision "CHANGES_REQUESTED") (and changes (not (equal decision "APPROVED"))))
+           (list (cons (format nil "✎ ~{~A~^ ~}" (or changes '("changes"))) "31")))
+          (lacking
+           (cons (cons lacking "33")
+                 (and approved (list (cons (format nil " ✔ ~{~A~^ ~}" approved) "32")))))
+          ((or approved (pr-ready-p pr))
+           (list (cons (format nil "✔ ~{~A~^ ~}" (or approved '("approved"))) "32")))
+          ((pr-info-reviewers pr) (list (cons (format nil "? ~{~A~^ ~}" (pr-info-reviewers pr)) "33")))
+          (t (list (cons "· no review" "2"))))))
+
+(defun approval-span (pr)
+  "One character for how far PR is with the approvals its rules ask for:
+○ none, ◔ ◑ ◕ part of the way, ● all; blank while unknown."
+  (multiple-value-bind (have need) (pr-approvals pr)
+    (cond ((or (null need) (zerop need)) (cons " " nil))
+          ((>= have need) (cons "●" "32"))
+          ((zerop have) (cons "○" "33"))
+          (t (let ((part (/ have need)))
+               (cons (cond ((< part 1/2) "◔") ((= part 1/2) "◑") (t "◕")) "33"))))))
+
+(defun approval-detail (pr)
+  "The teams whose approval PR still lacks, for the review cell, or NIL."
+  (let ((missing (nth-value 2 (pr-approvals pr))))
+    (and missing (format nil "needs ~{~A~^, ~}" missing))))
 
 (defun checks-spans (pr)
   "PR's checks as counts, failures first: ✗2 …4 ✓30."
@@ -165,7 +184,8 @@ row, the width and whether it is selected."
          (issue (first (pr-info-closing pr))))
     (columns cols selected nil
              (list (cons (list (ref-span (pr-info-number pr) (pr-info-url pr))) 6)
-                   (cons (review-spans pr) 20)
+                   (cons (list (approval-span pr)) 1)
+                   (cons (review-spans pr) 26)
                    (cons (checks-spans pr) 13)
                    (cons (list (threads-span pr (trow-info row))) 4)
                    (cons (list (conflict-span pr)) 1)
@@ -353,7 +373,8 @@ issues between it and the root, those shown once, in the order of their numbers.
   (multiple-value-bind (state at) (viewer-review pr viewer)
     (let ((newer (and at (pr-info-commit-at pr) (string> (pr-info-commit-at pr) at))))
       (append
-       (list (cond ((null state) (cons "new" "1;33"))
+       (list (cond ((and (null state) (needs-approval-of-p pr viewer)) (cons "needed" "1;31"))
+                   ((null state) (cons "new" "1;33"))
                    ((equal state "APPROVED") (cons "✔ approved" "32"))
                    ((equal state "CHANGES_REQUESTED") (cons "✎ changes" "31"))
                    (t (cons "💬 commented" "2"))))
@@ -400,6 +421,7 @@ others' PRs with threads waiting on you."
                  (format nil "~{~A~^ ~}" (pr-info-review-teams pr)))))
     (columns cols selected nil
              (list (cons (list (ref-span (pr-info-number pr) (pr-info-url pr))) 6)
+                   (cons (list (approval-span pr)) 1)
                    (cons (list (cons (or (pr-info-author pr) "?") "36")) 16)
                    (cons (list (cons (or team "") "2")) 12)
                    (cons (list (cons (age-text (pr-info-updated-at pr) (unix-now)) "2")) 4)
@@ -418,7 +440,7 @@ others' PRs with threads waiting on you."
 
 (register-view
  (make-view :id :prs :label "prs"
-            :doc "your open PRs by what each needs next: review, checks (✗ failed … pending ✓ passed), 💬 threads waiting on you, ⚠ conflicts, age, issue"
+            :doc "your open PRs by what each needs next: approvals its rules ask for (○ none ◔ ◑ ◕ some ● all; what is missing beside the review), review, checks (✗ failed … pending ✓ passed), 💬 threads waiting on you, ⚠ conflicts, age, issue"
             :rows #'prs-rows :github t :badge #'prs-badge
             :draw (lambda (board rows cols height now)
                     (declare (ignore now))
@@ -439,7 +461,7 @@ others' PRs with threads waiting on you."
 
 (register-view
  (make-view :id :reviews :label "reviews"
-            :doc "PRs that ask your review, yours then your teams': author, team, age, checks, size, and your last review (+commits: new since); then others' PRs with threads waiting on you"
+            :doc "PRs that ask your review, yours then your teams': approvals (○ ◔ ◑ ◕ ●; needed: your approval would count for a team still missing), author, team, age, checks, size, and your last review (+commits: new since); then others' PRs with threads waiting on you"
             :rows #'reviews-rows :github t :badge #'reviews-badge
             :draw (lambda (board rows cols height now)
                     (declare (ignore now))
