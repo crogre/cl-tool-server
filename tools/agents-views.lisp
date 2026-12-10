@@ -43,7 +43,7 @@
                (setf (cdr cell) (append (cdr cell) rows)))))
       (dolist (items (board-work-items board))
         (let ((viewer (work-items-viewer items)))
-          (dolist (pr (work-items-authored items))
+          (dolist (pr (work-items-yours items))
             (let ((group (focus-group-of pr viewer)))
               (apply #'add group
                      (pr-trow board pr (pr-agents agents pr))
@@ -83,7 +83,7 @@
 
 (defun focus-badge (board)
   (let ((waiting (loop for items in (board-work-items board)
-                       sum (loop for pr in (work-items-authored items)
+                       sum (loop for pr in (work-items-yours items)
                                  sum (length (waiting-threads pr (work-items-viewer items)))))))
     (and (plusp waiting) (format nil "💬~D" waiting))))
 

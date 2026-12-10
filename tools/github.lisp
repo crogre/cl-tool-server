@@ -32,11 +32,13 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
   additions deletions
   commit-at     ; when the last commit was made, ISO 8601
   reviewed-at   ; ((LOGIN . ISO-8601) ...), when each reviewer's latest review came
-  head-oid)     ; the commit the PR's branch points at
+  head-oid      ; the commit the PR's branch points at
+  assignees)    ; logins
 
 (defrecord issue-info number title url forge linked-branches)
 
 (defrecord work-items viewer issues authored reviewing
+  (assigned '())            ; open PRs of others assigned to you
   (involved '())            ; open PRs of others you commented on or reviewed
   rate-remaining rate-limit
   fetched error)
@@ -85,7 +87,7 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
 (defparameter *pr-fields*
   "number title url state isDraft author { login } headRefName headRefOid baseRefName reviewDecision
    updatedAt mergeable repository { nameWithOwner defaultBranchRef { name } }
-   additions deletions
+   additions deletions assignees(first: 5) { nodes { login } }
    commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state
      contexts(first: 0) { checkRunCountsByState { state count } statusContextCountsByState { state count } } } } } }
    reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
@@ -144,6 +146,7 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
    :check-counts (parse-check-counts (jget node "commits" "nodes" 0 "commit" "statusCheckRollup" "contexts"))
    :additions (jget node "additions") :deletions (jget node "deletions")
    :head-oid (jget node "headRefOid")
+   :assignees (loop for who in (jget node "assignees" "nodes") when (jget who "login") collect (jget who "login"))
    :commit-at (jget node "commits" "nodes" 0 "commit" "committedDate")
    :reviewed-at (loop for review in (jget node "latestReviews" "nodes")
                       when (jget review "submittedAt")
@@ -191,6 +194,8 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
                          collect (progn (push key seen) (parse-pr-info node (forge-of node) now))))
      :reviewing (loop for node in (jget data "reviewing" "nodes")
                       when (jget node "number") collect (parse-pr-info node (forge-of node) now))
+     :assigned (loop for node in (jget data "assignedPrs" "nodes")
+                     when (jget node "number") collect (parse-pr-info node (forge-of node) now))
      :involved (let ((seen '()))
                  (loop for node in (append (jget data "commented" "nodes") (jget data "reviewed" "nodes"))
                        for key = (list (jget node "repository" "nameWithOwner") (jget node "number"))
@@ -231,17 +236,19 @@ longer than it allows one request, and apart they run at once."
        (search-query "authored" "is:open is:pr author:@me archived:false sort:updated-desc" pr)
        (search-query "authoredOld" "is:open is:pr author:@me archived:false sort:updated-asc" pr)
        (search-query "reviewing" "is:open is:pr review-requested:@me archived:false sort:updated-desc" pr)
+       (search-query "assignedPrs" "is:open is:pr assignee:@me -author:@me archived:false sort:updated-desc" pr
+                     :limit *involved-limit*)
        (search-query "commented" "is:open is:pr commenter:@me -author:@me archived:false sort:updated-desc" pr
                      :limit *involved-limit*)
        (search-query "reviewed" "is:open is:pr reviewed-by:@me -author:@me archived:false sort:updated-desc" pr
                      :limit *involved-limit*)))))
 
-(defparameter *involved-aliases* '("commented" "reviewed")
+(defparameter *involved-aliases* '("commented" "reviewed" "assignedPrs")
   "Searches whose failure keeps the last answer rather than failing the fetch.")
 
 (defun fetch-work-items-data (host)
   "The data of every query of WORK-ITEMS-QUERIES on HOST merged into one table,
-an error message if a needed one failed, and whether the involved ones failed."
+an error message if a needed one failed, and the aliases of the involved ones that failed."
   (let ((replies (pmap (lambda (entry)
                          (multiple-value-bind (data error) (github-graphql host (cdr entry))
                            (list (car entry) data error)))
@@ -251,7 +258,7 @@ an error message if a needed one failed, and whether the involved ones failed."
         (involved-failed nil))
     (loop for (alias data failure) in replies
           do (cond (data (maphash (lambda (key value) (setf (gethash key merged) value)) data))
-                   ((member alias *involved-aliases* :test #'equal) (setf involved-failed t)
+                   ((member alias *involved-aliases* :test #'equal) (push alias involved-failed)
                     (log-message "agents: ~A: ~A" alias failure))
                    (t (setf error (or error failure)))))
     (values (and (null error) merged) error involved-failed)))
@@ -373,7 +380,12 @@ above each, with the fields of VARIANT, an entry of *CHAIN-VARIANTS*."
 (declaim (ftype function pr-news notify-pr-news thread-news))
 
 (defun work-items-prs (items)
-  (append (work-items-authored items) (work-items-reviewing items) (work-items-involved items)))
+  (append (work-items-authored items) (work-items-assigned items) (work-items-reviewing items)
+          (work-items-involved items)))
+
+(defun work-items-yours (items)
+  "The open PRs you wrote, then those of others assigned to you."
+  (append (work-items-authored items) (work-items-assigned items)))
 
 (defun pr-cache-key (pr)
   (cons (forge-key (pr-info-forge pr)) (pr-info-number pr)))
@@ -384,8 +396,11 @@ above each, with the fields of VARIANT, an entry of *CHAIN-VARIANTS*."
       (if data
           (let ((items (parse-work-items data host now))
                 (old (cache-get *work-items* host)))
-            (when (and involved-failed old)
-              (setf (work-items-involved items) (work-items-involved old)))
+            (when old
+              (when (intersection involved-failed '("commented" "reviewed") :test #'equal)
+                (setf (work-items-involved items) (work-items-involved old)))
+              (when (member "assignedPrs" involved-failed :test #'equal)
+                (setf (work-items-assigned items) (work-items-assigned old))))
             (dolist (pr (work-items-prs items))
               (when (pr-info-forge pr)
                 (cache-put *pr-details* (pr-cache-key pr) pr)))
@@ -395,7 +410,7 @@ above each, with the fields of VARIANT, an entry of *CHAIN-VARIANTS*."
                   (when (and before (equal (forge-key (pr-info-forge before)) (forge-key (pr-info-forge pr))))
                     (notify-pr-news pr (pr-news before pr (work-items-viewer items)))))))
             (cache-put *work-items* host items)
-            (fetch-approval-data host (append (work-items-authored items) (work-items-reviewing items)))
+            (fetch-approval-data host (append (work-items-yours items) (work-items-reviewing items)))
             (fetch-threads (stale-thread-prs items now) (work-items-viewer items)
                            (and old (work-items-viewer old) (work-items-authored items))))
           (let ((old (cache-get *work-items* host)))
@@ -847,7 +862,9 @@ else by anyone's approval."
     (and known (pr-threads-threads known))))
 
 (defun pr-mine-p (pr viewer)
-  (and pr viewer (string-equal (or (pr-info-author pr) "") viewer)))
+  "Whether PR is yours: you wrote it or it is assigned to you."
+  (and pr viewer (or (string-equal (or (pr-info-author pr) "") viewer)
+                     (member viewer (pr-info-assignees pr) :test #'string-equal))))
 
 (defun thread-waits-p (thread viewer)
   "Whether THREAD, open, has someone else's comment last."

@@ -54,9 +54,9 @@
         (unless reported
           (when (and viewer (pr-info-author pr))
             (setf (ag-work-kind agent)
-                  (if (string-equal viewer (pr-info-author pr)) nil :review)))
+                  (if (pr-mine-p pr viewer) nil :review)))
           ;; Your own PR, idle, waiting for reviewers: say whom it waits for.
-          (if (and viewer (string-equal viewer (or (pr-info-author pr) "")) (pending-review-p pr))
+          (if (and (pr-mine-p pr viewer) (pending-review-p pr))
               (progn (setf (ag-waiting-on agent) (format nil "~{~A~^, ~}" (pr-info-reviewers pr)))
                      (when (eq (ag-state agent) :idle) (set-state agent :waiting now)))
               (progn (setf (ag-waiting-on agent) nil)

@@ -1063,3 +1063,19 @@ subagents' rows afterwards."
       (cache-remove (second caches) (cons host 7))
       (cache-remove (third caches) (cons key 1))
       (cache-remove (third caches) (cons key 2)))))
+
+(deftest prs-assigned-to-you
+  (let* ((node (lambda (number author assignee)
+                 (format nil "{\"number\":~D,\"author\":{\"login\":~S},\"repository\":{\"nameWithOwner\":\"acme/api\"},
+                              \"assignees\":{\"nodes\":[{\"login\":~S}]}}" number author assignee)))
+         (items (call "parse-work-items"
+                      (parse-json (format nil "{\"viewer\":{\"login\":\"me\"},\"authored\":{\"nodes\":[~A]},
+                                               \"assignedPrs\":{\"nodes\":[~A]}}"
+                                          (funcall node 1 "me" "me") (funcall node 2 "sai" "me")))
+                      "forge.invalid" 0))
+         (assigned (first (call "work-items-assigned" items))))
+    (check (equal (mapcar (u "pr-info-number") (call "work-items-yours" items)) '(1 2)))
+    (check (equal (call "pr-info-assignees" assigned) '("me")))
+    (check (call "pr-mine-p" assigned "me") "assigned to you is yours")
+    (check (not (call "pr-mine-p" assigned "bob")))
+    (check (member 2 (mapcar (u "pr-info-number") (call "work-items-prs" items))) "its threads are fetched too")))

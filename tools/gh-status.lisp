@@ -164,7 +164,7 @@ row, the width and whether it is selected."
         (groups (mapcar #'list *pr-groups*)))
     (dolist (items (gh-work-items board))
       (let ((viewer (work-items-viewer items)))
-        (dolist (pr (work-items-authored items))
+        (dolist (pr (work-items-yours items))
           (let ((cell (assoc (focus-group-of pr viewer) groups)))
             (when cell
               (let ((row (pr-trow board pr (pr-agents agents pr))))
@@ -194,7 +194,11 @@ row, the width and whether it is selected."
                              (list (ref-span (car issue) (forge-url (pr-info-forge pr) :issue (car issue)) "36"))
                              (list (cons "–" "2")))
                          6))
-             (list (cons (one-line (pr-info-title pr) 300) nil))
+             (list (cons (if (string-equal (or (pr-info-author pr) "") (or (trow-info row) ""))
+                             ""
+                             (format nil "@~A " (pr-info-author pr)))
+                         "36")
+                   (cons (one-line (pr-info-title pr) 300) nil))
              (agent-spans row))))
 
 (defun prs-badge (board)
@@ -440,7 +444,7 @@ others' PRs with threads waiting on you."
 
 (register-view
  (make-view :id :prs :label "prs"
-            :doc "your open PRs by what each needs next: approvals its rules ask for (○ none ◔ ◑ ◕ some ● all; what is missing beside the review), review, checks (✗ failed … pending ✓ passed), 💬 threads waiting on you, ⚠ conflicts, age, issue"
+            :doc "your open PRs, and others' assigned to you (@author), by what each needs next: approvals its rules ask for (○ none ◔ ◑ ◕ some ● all; what is missing beside the review), review, checks (✗ failed … pending ✓ passed), 💬 threads waiting on you, ⚠ conflicts, age, issue"
             :rows #'prs-rows :github t :badge #'prs-badge
             :draw (lambda (board rows cols height now)
                     (declare (ignore now))

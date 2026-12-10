@@ -127,7 +127,8 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   agents board's frame with three views of its own. Tab, Shift-Tab or a digit
   switch between them, and PR and issue numbers are links that Ghostty and
   other terminals open on a click.
-  - **prs** groups your open PRs by what each needs next: reply to
+  - **prs** groups your open PRs, and others' assigned to you (marked
+    `@author`), by what each needs next: reply to
     reviewers, make requested changes, fix CI, resolve conflicts, merge, wait
     on reviewers, and drafts (folded). Each line shows how far the PR is
     with the approvals its branch's rules ask for (○ none, ◔ ◑ ◕ part of
@@ -274,7 +275,7 @@ an issue, a PR, a review request, a review thread or an issue above yours.
 keeping the rows above a match and those under it.
 
 GitHub is asked once per search, in parallel: your issues, up to 100 of your PRs (the
-newest and the oldest 50), review requests, and others' PRs you commented
+newest and the oldest 50), others' PRs assigned to you, review requests, and others' PRs you commented
 on or reviewed. Another request fetches your issues, open and the latest 100
 closed, with four levels of issues above each and the PRs that close them. A
 PR's review threads are fetched again only when it changed.
