@@ -1407,28 +1407,37 @@ return true to leave."
 (defun board-rows (board)
   (funcall (view-rows (board-view board)) board))
 
+(defun board-handle-key (board key rows)
+  "Act on KEY: in the help, a pending choice, a line being typed, or through
+the bindings. Returns true to leave."
+  (cond ((bd-help board) (help-key board key) nil)
+        ((bd-choice board) (board-choice-key board key) nil)
+        ((or (bd-input board) (bd-editing board) (bd-reply board)) (board-text-key board key rows) nil)
+        (t (board-key board key rows))))
+
+(defun board-step (board)
+  "One pass of the board: catch up, draw, and act on a key if one comes.
+Returns true to leave. The loop calls it by name each pass, so a reload
+reaches boards that are open."
+  (let ((generation (agents-generation)))
+    (unless (eql generation (bd-generation board))
+      (setf (bd-generation board) generation
+            (bd-agents board) (agent-snapshots))))
+  (place-agents (bd-agents board))
+  (when (view-github (board-view board))
+    (refresh-board-worktrees board)
+    (when (bd-hosts board) (refresh-stale-github (bd-hosts board))))
+  (let ((rows (board-rows board)))
+    (unless (and (bd-cursor board) (find (bd-cursor board) rows :key #'row-key :test #'equal))
+      (let ((first (find-if #'selectable-p rows)))
+        (setf (bd-cursor board) (and first (row-key first)))))
+    (refresh-preview board rows)
+    (board-render board rows)
+    (let ((key (read-key (bd-terminal board) *board-tick-ms*)))
+      (and key (board-handle-key board key rows)))))
+
 (defun board-loop (board)
-  (loop
-    (let ((generation (agents-generation)))
-      (unless (eql generation (bd-generation board))
-        (setf (bd-generation board) generation
-              (bd-agents board) (agent-snapshots))))
-    (place-agents (bd-agents board))
-    (when (view-github (board-view board))
-      (refresh-board-worktrees board)
-      (when (bd-hosts board) (refresh-stale-github (bd-hosts board))))
-    (let ((rows (board-rows board)))
-      (unless (and (bd-cursor board) (find (bd-cursor board) rows :key #'row-key :test #'equal))
-        (let ((first (find-if #'selectable-p rows)))
-          (setf (bd-cursor board) (and first (row-key first)))))
-      (refresh-preview board rows)
-      (board-render board rows)
-      (let ((key (read-key (bd-terminal board) *board-tick-ms*)))
-        (cond ((null key))
-              ((bd-help board) (help-key board key))
-              ((bd-choice board) (board-choice-key board key))
-              ((or (bd-input board) (bd-editing board) (bd-reply board)) (board-text-key board key rows))
-              ((board-key board key rows) (return)))))))
+  (loop until (board-step board)))
 
 (defun agents-ui (view &key (views '*views*) (title "agents") hosts folded)
   "Browse the agents on the client's terminal, starting in VIEW, a view id of

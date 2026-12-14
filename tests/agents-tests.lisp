@@ -1286,3 +1286,11 @@ subagents' rows afterwards."
                (set-option :label "bug")
                (check (equal (passing) '(21)) "an issue that names the PR as closing it"))))
       (cache-remove cache host))))
+
+(deftest keys-reach-a-pending-question
+  (let ((board (call "make-board" :views (u "*gh-views*") :view :prs))
+        (answered nil))
+    (call "board-confirm" board "Run it?" (lambda () (setf answered t)))
+    (check (null (call "board-handle-key" board #\y '())) "answering does not leave")
+    (check answered "y answers the question, not a binding")
+    (check (null (call "bd-choice" board)))))
