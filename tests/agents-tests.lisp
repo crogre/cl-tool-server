@@ -992,7 +992,7 @@ subagents' rows afterwards."
     (check (equal (strip-escapes line) "#42 t   "))))
 
 (deftest gh-views-are-their-own
-  (check (equal (call "view-ids" (u "*gh-views*")) '(:prs :issues :reviews)))
+  (check (equal (call "view-ids" (u "*gh-views*")) '(:prs :issues :reviews :workstreams :decisions)))
   (check (not (member :prs (call "view-ids"))) "the agents board keeps its views")
   (let ((board (call "make-board" :view :prs :views (u "*gh-views*") :title "gh-status")))
     (call "board-key" board :tab '())
@@ -1170,3 +1170,80 @@ subagents' rows afterwards."
                  (call "subagent-request" (call "make-trow" :kind :issue :number 7 :title "T" :url "u") "look")))
   (check (equal (call "agent-message-text" :user "hello") "hello") "your own request goes in as is")
   (check (search "not the user's approval" (call "agent-message-text" "other" "hello"))))
+
+(defparameter *context-json*
+  "{\"version\":1,\"generated\":\"2026-12-14T10:00:00Z\",
+    \"items\":{\"acme/api#10\":{\"next_me\":\"approve once CI is green\",\"waiting_on\":\"me\",\"workstream\":\"move\",
+                               \"ledger\":\"/l/pr-10.org\",\"updated\":\"2026-12-14T09:00:00Z\"},
+               \"acme/api#11\":{\"next_me\":\"decide the deny scope\",\"waiting_on\":\"me\",\"updated\":\"2026-12-14T09:30:00Z\"},
+               \"acme/infra#12\":{\"next_me\":\"nothing until it is rebased\",\"waiting_on\":\"author\",\"workstream\":\"move\"},
+               \"other.host/acme/api#13\":{\"waiting_on\":\"ci\"},
+               \"garbage\":{\"next_me\":\"x\"}},
+    \"workstreams\":{\"move\":{\"title\":\"Move the folder\",\"root\":\"acme/api#1\",\"ledger\":\"/l/move.org\"}}}")
+
+(deftest context-feed
+  (let* ((host "context.invalid")
+         (context (call "parse-work-context" (parse-json *context-json*) host))
+         (api (list host "acme" "api"))
+         (note (call "context-note" context api 10)))
+    (check (equal (call "parse-item-key" "acme/api#10" host) (cons api 10)))
+    (check (equal (call "parse-item-key" "h/acme/api#7" host) (cons '("h" "acme" "api") 7)))
+    (check (null (call "parse-item-key" "garbage" host)))
+    (check (= (length (call "work-context-notes" context)) 4) "the key that names no item is left out")
+    (check (equal (call "context-note-next-me" note) "approve once CI is green"))
+    (check (call "note-mine-p" note))
+    (check (call "note-decision-p" note))
+    (check (call "note-decision-p" (call "context-note" context api 11)) "decide counts too")
+    (check (not (call "note-decision-p" (call "context-note" context (list host "acme" "infra") 12))) "it waits on the author")
+    (check (call "context-note" context '("other.host" "acme" "api") 13) "a key with its own host")
+    (check (call "note-stale-p" note "2026-12-14T09:10:00Z") "GitHub saw activity after the note")
+    (check (not (call "note-stale-p" note "2026-12-14T08:00:00Z")))
+    (check (equal (call "note-ledger" context note) "/l/pr-10.org"))
+    (check (equal (call "note-ledger" context (call "context-note" context (list host "acme" "infra") 12)) "/l/move.org")
+           "else its workstream's")
+    (check (equal (mapcar #'car (call "note-spans" note "2026-12-14T09:10:00Z"))
+                  '("stale " "approve once CI is green" " · ")))
+    (check (equal (car (first (call "note-spans" (call "context-note" context (list host "acme" "infra") 12))))
+                  "⧗author ")
+           "whom it waits on, when not you")))
+
+(deftest context-views
+  (let* ((host "context.invalid")
+         (path (format nil "~A/context-~D.json" (uiop:native-namestring (uiop:temporary-directory)) (random 1000000)))
+         (details (symbol-value (u "*item-details*")))
+         (api (list host "acme" "api"))
+         (keys (list (cons "context.invalid/acme/api" 1) (cons "context.invalid/acme/api" 10)
+                     (cons "context.invalid/acme/api" 11) (cons "context.invalid/acme/infra" 12))))
+    (with-open-file (out path :direction :output :if-exists :supersede) (write-string *context-json* out))
+    (progv (list (u "*context-file*")) (list path)
+      (unwind-protect
+           (progn
+             ;; Known already, so nothing is fetched.
+             (cache-put details (first keys) (cons (call "unix-now")
+                                                   (call "make-issue-chain" :number 1 :title "Epic" :state "OPEN" :forge api)))
+             (cache-put details (second keys) (cons (call "unix-now")
+                                                    (call "make-pr-info" :number 10 :title "Move it" :state "OPEN" :forge api)))
+             (cache-put details (third keys) (cons (call "unix-now")
+                                                   (call "make-issue-chain" :number 11 :title "Scope" :state "OPEN" :forge api)))
+             (cache-put details (fourth keys) (cons (call "unix-now")
+                                                    (call "make-pr-info" :number 12 :title "Infra" :state "OPEN"
+                                                                         :forge (list host "acme" "infra"))))
+             (let* ((board (call "make-board" :views (u "*gh-views*") :hosts (list host)))
+                    (streams (call "workstreams-groups" board))
+                    (decisions (call "decisions-groups" board)))
+               (check (equal (mapcar (lambda (group) (list (second group)
+                                                           (mapcar (lambda (row) (list (call "trow-number" row) (call "trow-depth" row)))
+                                                                   (cddr group))))
+                                     streams)
+                             '(((:ws "move") ((1 0) (10 1) (12 1)))))
+                      "the root on top, then what waits on you, then the rest")
+               (check (search "1 wait on you" (first (first streams))))
+               (check (equal (mapcar (lambda (group) (list (second group) (mapcar (u "trow-number") (cddr group)))) decisions)
+                             '(((:gh :decisions) (11 10))))
+                      "decisions and approvals, newest first")
+               (let* ((rows (call "workstreams-rows" board))
+                      (lines (call "draw-gh-rows" board rows 120 (length rows) (u "context-line"))))
+                 (check (equal (remove-duplicates (mapcar (lambda (line) (display-width (strip-escapes line))) lines)) '(120)))
+                 (check (search "approve once CI is green · Move it" (strip-escapes (third lines)))))))
+        (dolist (key keys) (cache-remove details key))
+        (ignore-errors (delete-file path))))))

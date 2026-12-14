@@ -33,6 +33,7 @@
                              (:file "agents-zellij")
                              (:file "agents-ui")
                              (:file "agents-views")
+                             (:file "work-context")
                              (:file "gh-status")
                              (:file "agents-mcp")))))
 

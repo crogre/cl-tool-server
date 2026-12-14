@@ -123,8 +123,8 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   what every Claude Code agent on this machine is doing, and your GitHub work
   beside it. `agent-send NAME TEXT...` passes an agent a message. Both are
   described under [Agents board](#agents-board) below.
-- `gh-status [prs|issues|reviews]` is your GitHub work at a glance, in the
-  agents board's frame with three views of its own. Tab, Shift-Tab or a digit
+- `gh-status [prs|issues|reviews|workstreams|decisions]` is your GitHub
+  work at a glance, in the agents board's frame with views of its own. Tab, Shift-Tab or a digit
   switch between them, and PR and issue numbers are links that Ghostty and
   other terminals open on a click.
   - **prs** groups your open PRs, and others' assigned to you (marked
@@ -159,6 +159,34 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   patterns. One approval can count for both. The rules are fetched over REST
   hourly, the teams' members every six hours, and a PR's changed files when
   its head commit moves. A PR is ready to merge once it has them all.
+
+  - **workstreams** and **decisions** come from a context file another
+    program keeps (below): each workstream's root issue on top, then its
+    issues and PRs in any repository, with state, approvals, checks and what
+    each expects of you; and the items that wait on you, decisions and
+    approvals first, newest first.
+
+  **Context file.** The config's `:context-file` is a JSON file, replaced
+  atomically by whatever keeps it, saying what each item expects of you:
+
+  ```json
+  {"version": 1, "generated": "2026-12-14T10:00:00Z",
+   "items": {"owner/repo#14": {"next_me": "approve once CI is green",
+                               "waiting_on": "me",
+                               "workstream": "move", "ledger": "/abs/notes.org",
+                               "updated": "2026-12-14T09:55:00Z"}},
+   "workstreams": {"move": {"title": "Move the folder", "root": "owner/repo#9",
+                            "ledger": "/abs/move.org"}}}
+  ```
+
+  `waiting_on` is `me`, `author`, `reviewer:LOGIN`, `ci`, `infra` or
+  `merge-order:owner/repo#N`; a key may name its host, `host/owner/repo#N`.
+  `next_me` leads the item's title in every view, bold when it waits on you
+  and marked `stale` when GitHub saw activity after `updated`; the prs view
+  puts what waits on you in a group on top. Items the file names that
+  gh-status does not otherwise know are fetched by number. `L` opens an
+  item's ledger, or its workstream's, with the config's `:ledger-command`
+  (default `emacsclient -n`).
 
   In the prs view, `c` runs trigger-ci on the PR's local worktree, `m` marks
   a draft ready for review and `M` turns a PR back into a draft; each asks
@@ -325,6 +353,8 @@ Everything can be set in `~/.config/tool-server/agents.sexp`, one plist:
  :github-hosts ("github.example.com")  ; gh-status's hosts
  :priority-label-prefixes ("BW")       ; labels gh-status offers first
  :main-agent "main"                    ; the session gh-status asks for subagents
+ :context-file "~/.cache/pm/status.json" ; what each item expects of you
+ :ledger-command ("emacsclient" "-n")  ; how L opens a ledger
  :notify (:needs-you t :github t :budget t :stalled nil :sound "Submarine")
  :cost-alerts (5 15 30)                ; dollars
  :context-alerts (200000 400000 700000) ; tokens

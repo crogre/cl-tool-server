@@ -16,8 +16,9 @@
 
 (defvar *gh-views* '() "gh-status's views, in the order Tab steps through them.")
 
-(defparameter *pr-groups* '(:reply :changes :ci :conflicts :merge :waiting :draft)
-  "The groups of the prs view, in order: the focus view's, for your own PRs.")
+(defparameter *pr-groups* '(:next :reply :changes :ci :conflicts :merge :waiting :draft)
+  "The groups of the prs view, in order: what the context file says waits on
+you, then the focus view's.")
 
 ;;; Cells
 
@@ -125,6 +126,23 @@ approvals it still lacks), asked of whom, or nobody."
               (cons (format nil " ~A" (or (ag-name agent) "agent")) "2")
               (cons (if (rest agents) (format nil " +~D" (length (rest agents))) "") "2"))))))
 
+(defun gh-context (board)
+  "The context file's WORK-CONTEXT for BOARD's first host, or NIL."
+  (let ((host (first (tree-hosts board))))
+    (and host (work-context host))))
+
+(defun note-spans (note &optional activity)
+  "What NOTE, a CONTEXT-NOTE, expects of you, to lead an item's title: bold
+when it waits on you, dim with whom it waits on otherwise, and marked stale
+when written before ACTIVITY, the item's last change on GitHub."
+  (when (and note (context-note-next-me note))
+    (let ((stale (note-stale-p note activity))
+          (mine (note-mine-p note)))
+      (append (and stale (list (cons "stale " "33")))
+              (unless mine (list (cons (format nil "⧗~A " (or (context-note-waiting-on note) "?")) "2")))
+              (list (cons (one-line (context-note-next-me note) 100) (cond ((not mine) "2") (stale "33") (t "1;33")))
+                    (cons " · " "2"))))))
+
 (defun columns (cols selected prefix fixed title tail &optional (tail-max 24))
   "A row's line: the cursor and PREFIX, FIXED cells ((SPANS . WIDTH) ...), TITLE
 in the room left, then TAIL spans, at most TAIL-MAX wide."
@@ -170,18 +188,20 @@ row, the width and whether it is selected."
 (defun prs-groups (board)
   "((LABEL KEY TROW ...) ...): your open PRs by what each needs next."
   (let ((agents (remove-if #'subagent-p (live-agents board)))
+        (context (gh-context board))
         (groups (mapcar #'list *pr-groups*)))
     (dolist (items (gh-work-items board))
       (let ((viewer (work-items-viewer items)))
         (dolist (pr (work-items-yours items))
-          (let ((cell (assoc (focus-group-of pr viewer) groups)))
+          (let* ((note (context-note context (pr-info-forge pr) (pr-info-number pr)))
+                 (cell (assoc (if (note-mine-p note) :next (focus-group-of pr viewer)) groups)))
             (when cell
               (let ((row (pr-trow board pr (pr-agents agents pr))))
-                (setf (trow-info row) viewer)
+                (setf (trow-info row) viewer (trow-note row) note)
                 (push row (cdr cell))))))))
     (loop for (id . rows) in groups
           when rows
-            collect (list* (second (assoc id *focus-groups*)) (list :gh id)
+            collect (list* (or (second (assoc id *focus-groups*)) "NEXT FROM YOU") (list :gh id)
                            (sort (nreverse rows) #'string> :key (lambda (row) (or (pr-info-updated-at (trow-pr row)) "")))))))
 
 (defun prs-rows (board)
@@ -203,12 +223,17 @@ row, the width and whether it is selected."
                              (list (ref-span (car issue) (forge-url (pr-info-forge pr) :issue (car issue)) "36"))
                              (list (cons "–" "2")))
                          6))
-             (list (cons (if (string-equal (or (pr-info-author pr) "") (or (trow-info row) ""))
-                             ""
-                             (format nil "@~A " (pr-info-author pr)))
-                         "36")
-                   (title-span pr))
+             (pr-title-spans row pr)
              (agent-spans row))))
+
+(defun pr-title-spans (row pr)
+  "ROW's note, then the author when it is someone else's PR, then PR's title."
+  (append (note-spans (trow-note row) (pr-info-updated-at pr))
+          (list (cons (if (string-equal (or (pr-info-author pr) "") (or (trow-info row) ""))
+                          ""
+                          (format nil "@~A " (pr-info-author pr)))
+                      "36")
+                (title-span pr))))
 
 (defun prs-badge (board)
   "How many of your PRs need you: replies, changes, CI or conflicts."
@@ -262,7 +287,12 @@ chain, with the issues between as rows of their own."
         (groups '()))
     (dolist (host (tree-hosts board))
       (let* ((issues (issue-chains-of host))
-             (rows (mapcar (lambda (issue) (issue-trow board issue agents)) issues))
+             (context (gh-context board))
+             (rows (mapcar (lambda (issue)
+                             (let ((row (issue-trow board issue agents)))
+                               (setf (trow-note row) (context-note context (trow-forge row) (trow-number row)))
+                               row))
+                           issues))
              (chains (full-chains rows))
              (roots (make-hash-table :test 'equal)))
         ;; The issues at the top of a chain, so one of yours there heads its group.
@@ -288,7 +318,7 @@ chain, with the issues between as rows of their own."
                                                            (if (eq (first (first group)) :loose)
                                                                most-positive-fixnum
                                                                (third (first group)))))
-          collect (list* label key (issue-rows entries)))))
+          collect (list* label key (issue-rows entries (gh-context board))))))
 
 (defun issue-group-label (forge root rows)
   "The heading of the group under ROOT, a chain entry, or of the issues without one."
@@ -302,7 +332,7 @@ chain, with the issues between as rows of their own."
                   (equal state "CLOSED") mine)))
       (format nil "~A · no epic" (repo-label forge))))
 
-(defun issue-rows (entries)
+(defun issue-rows (entries &optional context)
   "Rows for ENTRIES, ((CHAIN-BELOW-ROOT . TROW) ...): each issue under the
 issues between it and the root, those shown once, in the order of their numbers."
   (let ((sorted (stable-sort (copy-list entries)
@@ -320,7 +350,9 @@ issues between it and the root, those shown once, in the order of their numbers.
               for depth from 0
               unless (member (first parent) shown)
                 do (push (first parent) shown)
-                   (push (parent-trow (trow-forge row) parent depth) rows))
+                   (let ((above (parent-trow (trow-forge row) parent depth)))
+                     (setf (trow-note above) (context-note context (trow-forge row) (first parent)))
+                     (push above rows)))
         (setf (trow-depth row) (length chain))
         (unless (member (trow-number row) shown)
           (push (trow-number row) shown)
@@ -360,7 +392,8 @@ issues between it and the root, those shown once, in the order of their numbers.
                        (cons (list (cons (if (and total (plusp total)) (format nil "~D/~D" (or done 0) total) "")
                                          "2"))
                              5))
-                 (list (cons (one-line (trow-title row) 300) (cond (closed "2;9") (parent "2"))))
+                 (append (note-spans (trow-note row))
+                         (list (cons (one-line (trow-title row) 300) (cond (closed "2;9") (parent "2")))))
                  (append (and (not parent) (issue-flag-spans info prs))
                          (pr-list-spans prs)
                          (agent-spans row))
@@ -514,12 +547,14 @@ come, soonest first, then the past, latest first; as (TITLE . WHEN)."
   "((LABEL KEY TROW ...) ...): review requests, yours then your teams', then
 others' PRs with threads waiting on you."
   (let ((agents (remove-if #'subagent-p (live-agents board)))
+        (context (gh-context board))
         (direct '()) (team '()) (drafts '()) (threads '()))
     (dolist (items (gh-work-items board))
       (let ((viewer (work-items-viewer items)))
         (flet ((row (pr)
                  (let ((row (pr-trow board pr (pr-agents agents pr) :kind :review :title (pr-info-title pr))))
-                   (setf (trow-info row) viewer)
+                   (setf (trow-info row) viewer
+                         (trow-note row) (context-note context (pr-info-forge pr) (pr-info-number pr)))
                    row)))
           (dolist (pr (work-items-reviewing items))
             (cond ((pr-info-draft pr) (push (row pr) drafts))
@@ -554,13 +589,161 @@ others' PRs with threads waiting on you."
                    (cons (checks-spans pr) 13)
                    (cons (list (size-span pr)) 12)
                    (cons (append (list (threads-span pr viewer) (cons " " nil)) (your-review-spans pr viewer)) 22))
-             (list (title-span pr))
+             (append (note-spans (trow-note row) (pr-info-updated-at pr)) (list (title-span pr)))
              (agent-spans row))))
 
 (defun reviews-badge (board)
   (let ((count (loop for (nil (nil id) . rows) in (reviews-groups board)
                      when (eq id :direct) sum (length rows))))
     (and (plusp count) (format nil "~D" count))))
+
+;;; Workstreams and decisions, from the context file
+
+(defun context-trow (board agents forge number note &key (depth 0))
+  "A row for issue or PR NUMBER of FORGE, as far as it is known, with NOTE."
+  (let* ((item (known-item forge number))
+         (row (cond ((pr-info-p item) (pr-trow board item (pr-agents agents item)))
+                    ((issue-chain-p item) (issue-trow board item agents))
+                    (t (make-trow :key (list :item (forge-key forge) number) :kind :item :forge forge :number number
+                                  :title "…" :url (forge-url forge :issue number))))))
+    (setf (trow-note row) note
+          (trow-depth row) depth
+          (trow-info row) (if (issue-chain-p item) item (viewer-login forge)))
+    row))
+
+(defun context-line (row cols selected)
+  "A line for an item of the workstreams or decisions view: kind, number,
+repository, state, approvals and checks or progress, the note's age, then
+what it expects of you and the title."
+  (let* ((pr (and (member (trow-kind row) '(:pr :review)) (trow-pr row)))
+         (issue (and (eq (trow-kind row) :issue) (trow-info row)))
+         (note (trow-note row)))
+    (columns cols selected (trow-prefix row)
+             (list (cons (list (cond (pr (cons "P" "35"))
+                                     (issue (cons (type-letter (trow-type row)) (type-sgr (trow-type row))))
+                                     (t (cons "?" "2"))))
+                         1)
+                   (cons (list (if pr (pr-ref-span pr) (ref-span (trow-number row) (trow-url row)))) 6)
+                   (cons (list (cons (third (trow-forge row)) "2")) 14)
+                   (cons (list (cond (pr (multiple-value-bind (glyph sgr) (pr-state-glyph pr) (cons glyph sgr)))
+                                     ((null issue) (cons "" nil))
+                                     ((equal (issue-chain-state issue) "CLOSED") (cons "✔" "35"))
+                                     (t (cons "●" "32"))))
+                         1)
+                   (cons (cond (pr (cons (approval-span pr) (cons (cons " " nil) (checks-spans pr))))
+                               ((and issue (plusp (issue-chain-total issue)))
+                                (list (cons (format nil "~D/~D" (issue-chain-done issue) (issue-chain-total issue)) "2")))
+                               (t (list (cons "" nil))))
+                         15)
+                   (cons (list (cons (if note (age-text (context-note-updated note) (unix-now)) "") "2")) 4))
+             (append (note-spans note (and pr (pr-info-updated-at pr)))
+                     (list (cons (one-line (or (trow-title row) "") 300)
+                                 (if (or (and pr (member (pr-info-state pr) '("MERGED" "CLOSED") :test #'equal))
+                                         (and issue (equal (issue-chain-state issue) "CLOSED")))
+                                     "2" nil))))
+             (agent-spans row))))
+
+(defun note-order (a b)
+  "Notes that wait on you first, then by number."
+  (cond ((and (note-mine-p a) (not (note-mine-p b))) t)
+        ((and (note-mine-p b) (not (note-mine-p a))) nil)
+        (t (< (context-note-number a) (context-note-number b)))))
+
+(defun workstreams-groups (board)
+  "((LABEL KEY TROW ...) ...): each workstream's root on top, then its other items."
+  (let ((context (gh-context board))
+        (agents (remove-if #'subagent-p (live-agents board))))
+    (refresh-context-items context)
+    (when context
+      (let ((slugs (sort (remove-duplicates
+                          (append (mapcar #'workstream-slug (work-context-workstreams context))
+                                  (remove nil (mapcar #'context-note-workstream (work-context-notes context))))
+                          :test #'equal)
+                         #'string<)))
+        (loop for slug in slugs
+              for stream = (context-workstream context slug)
+              for root = (and stream (workstream-root stream))
+              for notes = (remove-if-not (lambda (note)
+                                           (and (equal (context-note-workstream note) slug)
+                                                (not (and root (same-item-p (car root) (cdr root) note)))))
+                                         (work-context-notes context))
+              for mine = (count-if #'note-mine-p notes)
+              collect (list* (format nil "~A~@[ · ~A~]~[~:; · ~:*~D wait on you~]"
+                                     slug (and stream (workstream-title stream)) mine)
+                             (list :ws slug)
+                             (append (and root (list (context-trow board agents (car root) (cdr root)
+                                                                   (context-note context (car root) (cdr root)))))
+                                     (mapcar (lambda (note)
+                                               (context-trow board agents (context-note-forge note) (context-note-number note)
+                                                             note :depth (if root 1 0)))
+                                             (sort notes #'note-order)))))))))
+
+(defun workstreams-rows (board)
+  (item-rows board (workstreams-groups board)))
+
+(defun decisions-groups (board)
+  "((LABEL KEY TROW ...) ...): what the context file says waits on you,
+decisions and approvals first, newest first."
+  (let ((context (gh-context board))
+        (agents (remove-if #'subagent-p (live-agents board))))
+    (refresh-context-items context)
+    (when context
+      (let* ((mine (sort (remove-if-not #'note-mine-p (work-context-notes context)) #'string>
+                         :key (lambda (note) (or (context-note-updated note) ""))))
+             (rows (lambda (notes)
+                     (mapcar (lambda (note)
+                               (context-trow board agents (context-note-forge note) (context-note-number note) note))
+                             notes))))
+        (remove nil
+                (list (let ((decisions (remove-if-not #'note-decision-p mine)))
+                        (and decisions (list* "DECISIONS AND APPROVALS" (list :gh :decisions) (funcall rows decisions))))
+                      (let ((rest (remove-if #'note-decision-p mine)))
+                        (and rest (list* "OTHER NEXT STEPS OF YOURS" (list :gh :next-steps) (funcall rows rest))))))))))
+
+(defun decisions-rows (board)
+  (item-rows board (decisions-groups board)))
+
+(defun decisions-badge (board)
+  (let* ((context (gh-context board))
+         (count (and context (count-if #'note-decision-p (work-context-notes context)))))
+    (and count (plusp count) (format nil "~D" count))))
+
+(defun context-info (board)
+  (let* ((path (context-file))
+         (context (gh-context board)))
+    (github-info board (cond ((null path) "no :context-file in the config")
+                             ((null context) (format nil "no ~A yet" (abbreviate-home path)))
+                             ((work-context-error context))
+                             (t (format nil "context ~A" (age-text (work-context-generated context) (unix-now))))))))
+
+(defun open-ledger (board row)
+  "Open the ledger of ROW's item, or of its workstream, with the config's :ledger-command."
+  (let* ((context (gh-context board))
+         (item (item-of row))
+         (path (cond (item (note-ledger context (trow-note item)))
+                     ((and (eq (first row) :group) (eq (first (second row)) :ws))
+                      (let ((stream (context-workstream context (second (second row)))))
+                        (and stream (workstream-ledger stream)))))))
+    (if (null path)
+        (setf (bd-message board) "No ledger is known for this row")
+        (let ((command (append (agents-option :ledger-command '("emacsclient" "-n")) (list (expand-home path)))))
+          (setf (bd-message board) (format nil "Opening ~A…" (abbreviate-home path)))
+          (make-command-thread
+           (lambda ()
+             (multiple-value-bind (out ok err) (capture-output command :environment (or *client-environment* (sb-ext:posix-environ)))
+               (declare (ignore out))
+               (setf (bd-message board)
+                     (if ok
+                         (format nil "Opened ~A" (abbreviate-home path))
+                         (format nil "~A: ~A" (first command) (trim err))))))
+           :name "gh-status ledger")))))
+
+(defparameter *ledger-binding*
+  (bind '(#\L) "L" "open the ledger the context file names for the item, or for its workstream (the config's :ledger-command, default emacsclient -n)"
+        :action (lambda (board rows row agent)
+                  (declare (ignore rows agent))
+                  (open-ledger board row)
+                  nil)))
 
 ;;; Acting on PRs: CI, drafts, and subagents through your main session
 
@@ -705,7 +888,7 @@ agent on FORGE's default branch that was active last."
                     (declare (ignore now))
                     (draw-gh-rows board rows cols height #'pr-line))
             :info (lambda (board) (github-info board))
-            :bindings (append *pr-action-bindings* (list *subagent-binding*) *item-bindings*))
+            :bindings (append *pr-action-bindings* (list *subagent-binding* *ledger-binding*) *item-bindings*))
  '*gh-views*)
 
 (register-view
@@ -715,7 +898,7 @@ agent on FORGE's default branch that was active last."
             :draw (lambda (board rows cols height now)
                     (declare (ignore now))
                     (draw-gh-rows board rows cols height #'issue-line))
-            :bindings (append *issue-filter-bindings* (list *subagent-binding*) *item-bindings*))
+            :bindings (append *issue-filter-bindings* (list *subagent-binding* *ledger-binding*) *item-bindings*))
  '*gh-views*)
 
 (register-view
@@ -726,7 +909,27 @@ agent on FORGE's default branch that was active last."
                     (declare (ignore now))
                     (draw-gh-rows board rows cols height #'review-line))
             :info (lambda (board) (github-info board))
-            :bindings (cons *subagent-binding* *item-bindings*))
+            :bindings (list* *subagent-binding* *ledger-binding* *item-bindings*))
+ '*gh-views*)
+
+(register-view
+ (make-view :id :workstreams :label "workstreams"
+            :doc "the context file's workstreams: each one's root issue on top, then its issues and PRs in any repository, with state, approvals, checks, the note's age and what each expects of you"
+            :rows #'workstreams-rows :github t :info #'context-info
+            :draw (lambda (board rows cols height now)
+                    (declare (ignore now))
+                    (draw-gh-rows board rows cols height #'context-line))
+            :bindings (list* *subagent-binding* *ledger-binding* *item-bindings*))
+ '*gh-views*)
+
+(register-view
+ (make-view :id :decisions :label "decisions"
+            :doc "what the context file says waits on you: decisions and approvals first, then your other next steps, newest first"
+            :rows #'decisions-rows :github t :badge #'decisions-badge :info #'context-info
+            :draw (lambda (board rows cols height now)
+                    (declare (ignore now))
+                    (draw-gh-rows board rows cols height #'context-line))
+            :bindings (list* *subagent-binding* *ledger-binding* *item-bindings*))
  '*gh-views*)
 
 (defun cwd-github-host ()
@@ -744,7 +947,7 @@ for those of the agents."
 (defcommand gh-status (&rest args)
   "Your GitHub work at a glance: your PRs, your issues under their epics, and
 the reviews asked of you, with the agents on each.
-usage: gh-status [[-v|--view] prs|issues|reviews]
+usage: gh-status [[-v|--view] prs|issues|reviews|workstreams|decisions]
 
 Tab and Shift-Tab or a digit switch views, / filters, enter jumps to an
 item's agent or opens it, o opens it on GitHub, s starts an agent on it, z
@@ -753,7 +956,7 @@ config's :github-hosts in ~/.config/tool-server/agents.sexp, else from the
 repository you run it in, else from the agents'."
   (let* ((names (remove-if (lambda (arg) (member arg '("-v" "--view") :test #'string=)) args))
          (view (first names)))
-    (when (rest names) (fail "usage: gh-status [[-v|--view] prs|issues|reviews]"))
+    (when (rest names) (fail "usage: gh-status [[-v|--view] prs|issues|reviews|workstreams|decisions]"))
     (let ((id (if view
                   (or (find view (view-ids '*gh-views*) :test #'string-equal)
                       (fail "no view ~A; there are ~{~(~A~)~^, ~}" view (view-ids '*gh-views*)))
