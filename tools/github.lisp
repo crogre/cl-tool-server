@@ -33,7 +33,8 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
   commit-at     ; when the last commit was made, ISO 8601
   reviewed-at   ; ((LOGIN . ISO-8601) ...), when each reviewer's latest review came
   head-oid      ; the commit the PR's branch points at
-  assignees)    ; logins
+  assignees     ; logins
+  (labels '()))  ; label names
 
 (defrecord issue-info number title url forge linked-branches)
 
@@ -89,7 +90,7 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
 (defparameter *pr-fields*
   "number title url state isDraft author { login } headRefName headRefOid baseRefName reviewDecision
    updatedAt mergeable repository { nameWithOwner defaultBranchRef { name } }
-   additions deletions assignees(first: 5) { nodes { login } }
+   additions deletions assignees(first: 5) { nodes { login } } labels(first: 10) { nodes { name } }
    commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state
      contexts(first: 0) { checkRunCountsByState { state count } statusContextCountsByState { state count } } } } } }
    reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
@@ -149,6 +150,7 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
    :additions (jget node "additions") :deletions (jget node "deletions")
    :head-oid (jget node "headRefOid")
    :assignees (loop for who in (jget node "assignees" "nodes") when (jget who "login") collect (jget who "login"))
+   :labels (loop for label in (jget node "labels" "nodes") when (jget label "name") collect (jget label "name"))
    :commit-at (jget node "commits" "nodes" 0 "commit" "committedDate")
    :reviewed-at (loop for review in (jget node "latestReviews" "nodes")
                       when (jget review "submittedAt")

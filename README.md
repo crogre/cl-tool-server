@@ -188,6 +188,11 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   item's ledger, or its workstream's, with the config's `:ledger-command`
   (default `emacsclient -n`).
 
+  The label and sprint filters hold in the prs view too: a PR passes by its
+  own labels or those of the issues it is linked to (those it closes and
+  those that name it), and by those issues' sprints. Both views share them,
+  so picking Sprint 15 in one narrows the other.
+
   In the prs view, `c` runs trigger-ci on the PR's local worktree, `m` marks
   a draft ready for review and `M` turns a PR back into a draft; each asks
   first. In every view, `a` asks your main Claude session to start a

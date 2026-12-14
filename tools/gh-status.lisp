@@ -192,7 +192,7 @@ row, the width and whether it is selected."
         (groups (mapcar #'list *pr-groups*)))
     (dolist (items (gh-work-items board))
       (let ((viewer (work-items-viewer items)))
-        (dolist (pr (work-items-yours items))
+        (dolist (pr (remove-if-not (lambda (pr) (pr-passes-p board pr)) (work-items-yours items)))
           (let* ((note (context-note context (pr-info-forge pr) (pr-info-number pr)))
                  (cell (assoc (if (note-mine-p note) :next (focus-group-of pr viewer)) groups)))
             (when cell
@@ -399,18 +399,50 @@ issues between it and the root, those shown once, in the order of their numbers.
                          (agent-spans row))
                  (max 24 (floor cols 4)))))))
 
+(defun filters-text (board &optional (done t))
+  "The active filters, for a view's top bar, such as \"label X · Sprint 15\", or NIL."
+  (let* ((sprint (board-option board :sprint))
+         (parts (remove nil (list (let ((label (board-option board :label))) (and label (format nil "label ~A" label)))
+                                  (cond ((eq sprint :none) "no sprint") (sprint sprint))
+                                  (and done (board-option board :hide-done) "done hidden")))))
+    (and parts (format nil "~{~A~^ · ~}" parts))))
+
+(defun pr-issues (board pr)
+  "Your issues PR is linked to: those it closes, and those that name it as closing them."
+  (let ((key (forge-key (pr-info-forge pr))))
+    (remove-if-not (lambda (issue)
+                     (and (equal (forge-key (issue-chain-forge issue)) key)
+                          (or (assoc (issue-chain-number issue) (pr-info-closing pr))
+                              (find (pr-info-number pr) (issue-chain-prs issue) :key #'pr-info-number))))
+                   (board-issues board))))
+
+(defun pr-passes-p (board pr)
+  "Whether PR passes the label and sprint filters: by its own labels or its
+issues', and by its issues' sprints."
+  (let ((label (board-option board :label))
+        (sprint (board-option board :sprint)))
+    (or (and (null label) (null sprint))
+        (let ((issues (pr-issues board pr)))
+          (and (or (null label)
+                   (member label (pr-info-labels pr) :test #'string=)
+                   (some (lambda (issue) (member label (issue-chain-labels issue) :test #'string=)) issues))
+               (cond ((null sprint) t)
+                     ((eq sprint :none) (notany #'issue-chain-sprints issues))
+                     (t (some (lambda (issue) (member sprint (issue-chain-sprints issue) :key #'first :test #'string=))
+                              issues))))))))
+
+(defun prs-info (board)
+  (github-info board (filters-text board nil)))
+
 (defun issues-info (board)
   (let* ((hosts (tree-hosts board))
          (errors (remove nil (mapcar (lambda (host) (nth-value 1 (issue-chains-of host))) hosts)))
          (loading (some (lambda (host) (null (cache-get *issue-chains* host))) hosts))
-         (sprint (board-option board :sprint))
-         (filters (format nil "~@[label ~A · ~]~@[~A · ~]~:[~;done hidden · ~]"
-                          (board-option board :label)
-                          (cond ((eq sprint :none) "no sprint") (sprint sprint))
-                          (board-option board :hide-done))))
-    (github-info board (format nil "~A~@[~A~]" filters
-                               (cond (errors (format nil "issues: ~A" (first errors)))
-                                     (loading "loading issues…"))))))
+         (filters (filters-text board)))
+    (github-info board (let ((parts (remove nil (list filters
+                                                      (cond (errors (format nil "issues: ~A" (first errors)))
+                                                            (loading "loading issues…"))))))
+                         (and parts (format nil "~{~A~^ · ~}" parts))))))
 
 ;;; Filters of the issues view: done issues, a label, a sprint
 
@@ -427,14 +459,22 @@ issues between it and the root, those shown once, in the order of their numbers.
 (defun board-issues (board)
   (loop for host in (tree-hosts board) append (issue-chains-of host)))
 
-(defun popular-labels (issues &optional (prefixes (agents-option :priority-label-prefixes '())) (limit 9))
-  "((NAME . COUNT) ...) of the labels on the open ISSUES worth filtering on:
-not those every one has; those that start with one of PREFIXES first (the
-config's :priority-label-prefixes, such as (\"BW\")), then the most used."
-  (let ((open (remove "CLOSED" issues :key #'issue-chain-state :test #'equal))
+(defun open-label-sets (board)
+  "The labels of each open issue of yours, and of each of your open PRs."
+  (append (loop for issue in (board-issues board)
+                unless (equal (issue-chain-state issue) "CLOSED") collect (issue-chain-labels issue))
+          (loop for items in (gh-work-items board)
+                append (mapcar #'pr-info-labels (work-items-yours items)))))
+
+(defun popular-labels (label-sets &optional (prefixes (agents-option :priority-label-prefixes '())) (limit 9))
+  "((NAME . COUNT) ...) of the labels in LABEL-SETS, the label lists of open
+items, worth filtering on: not those every item has; those that start with one
+of PREFIXES first (the config's :priority-label-prefixes, such as (\"BW\")),
+then the most used."
+  (let ((open label-sets)
         (counts (make-hash-table :test 'equal)))
-    (dolist (issue open)
-      (dolist (label (issue-chain-labels issue)) (incf (gethash label counts 0))))
+    (dolist (labels open)
+      (dolist (label (remove-duplicates labels :test #'equal)) (incf (gethash label counts 0))))
     (let ((labels (loop for label being the hash-keys of counts using (hash-value count)
                         when (< count (length open)) collect (cons label count))))
       (flet ((bw-p (label) (some (lambda (prefix) (uiop:string-prefix-p prefix label)) prefixes)))
@@ -475,7 +515,7 @@ come, soonest first, then the past, latest first; as (TITLE . WHEN)."
               (subseq ordered 0 (min limit (length ordered)))))))
 
 (defun choose-label (board)
-  (let ((labels (popular-labels (board-issues board))))
+  (let ((labels (popular-labels (open-label-sets board))))
     (board-choose board
                   (format nil "label: ~{~A~^  ~}  0 any" (loop for (name . count) in labels for i from 1
                                                               collect (format nil "~D ~A (~D)" i name count)))
@@ -496,16 +536,8 @@ come, soonest first, then the past, latest first; as (TITLE . WHEN)."
                                collect (let ((title title))
                                          (cons (digit-char i) (lambda () (setf (board-option board :sprint) title)))))))))
 
-(defparameter *issue-filter-bindings*
+(defparameter *label-sprint-bindings*
   (list
-   (bind '(#\d) "d" "show or hide done issues"
-         :hint (lambda (board row agent)
-                 (declare (ignore row agent))
-                 (if (board-option board :hide-done) "d show done" "d hide done"))
-         :action (lambda (board rows row agent)
-                   (declare (ignore rows row agent))
-                   (setf (board-option board :hide-done) (not (board-option board :hide-done)))
-                   nil))
    (bind '(#\l) "l" "filter on a label: those of :priority-label-prefixes first, then the most used (0 for any)" :hint "l label"
          :action (lambda (board rows row agent)
                    (declare (ignore rows row agent))
@@ -516,7 +548,22 @@ come, soonest first, then the past, latest first; as (TITLE . WHEN)."
                    (declare (ignore rows row agent))
                    (choose-sprint board)
                    nil)))
+  "Keys that filter on a label or a sprint, shared by the views that offer them.")
+
+(defparameter *issue-filter-bindings*
+  (list*
+   (bind '(#\d) "d" "show or hide done issues"
+         :hint (lambda (board row agent)
+                 (declare (ignore row agent))
+                 (if (board-option board :hide-done) "d show done" "d hide done"))
+         :action (lambda (board rows row agent)
+                   (declare (ignore rows row agent))
+                   (setf (board-option board :hide-done) (not (board-option board :hide-done)))
+                   nil))
+   *label-sprint-bindings*)
   "Keys of the issues view's filters.")
+
+
 
 ;;; Reviews
 
@@ -887,8 +934,8 @@ agent on FORGE's default branch that was active last."
             :draw (lambda (board rows cols height now)
                     (declare (ignore now))
                     (draw-gh-rows board rows cols height #'pr-line))
-            :info (lambda (board) (github-info board))
-            :bindings (append *pr-action-bindings* (list *subagent-binding* *ledger-binding*) *item-bindings*))
+            :info #'prs-info
+            :bindings (append *pr-action-bindings* *label-sprint-bindings* (list *subagent-binding* *ledger-binding*) *item-bindings*))
  '*gh-views*)
 
 (register-view

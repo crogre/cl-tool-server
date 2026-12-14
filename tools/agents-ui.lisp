@@ -839,9 +839,12 @@ checked out where. The board shows what it last read meanwhile."
   (let* ((hosts (tree-hosts board))
          (items (remove nil (mapcar (lambda (host) (cache-get *work-items* host)) hosts)))
          (errors (remove nil (mapcar #'work-items-error items))))
-    (format nil "~@[~A · ~]~:[~;loading GitHub… ~]~@[~A ~]~:[~;no GitHub repositories among the agents~]~@[· ~A~]"
-            extra (< (length items) (length hosts)) (first errors) (null hosts)
-            (rate-limit-text hosts))))
+    (format nil "~{~A~^ · ~}"
+            (remove nil (list extra
+                              (and (< (length items) (length hosts)) "loading GitHub…")
+                              (first errors)
+                              (and (null hosts) "no GitHub repositories among the agents")
+                              (rate-limit-text hosts))))))
 
 (defun tree-info (board)
   (github-info board (and (bd-order board) (format nil "by ~A" (second (assoc (bd-order board) *tree-orders*))))))
