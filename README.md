@@ -140,7 +140,10 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
     type, state (● open, ✔ closed), sub-issues done and the PRs that close
     it. Closed epics are left out, and a closed issue shows only while the
     epic nearest above it is open. ⚑ marks an open issue whose PRs are all
-    merged.
+    merged. `d` hides or shows done issues, `l` filters on a label (those
+    that start with one of the config's `:priority-label-prefixes` first,
+    then the most used) and `S` on a sprint, the current one first: the
+    "Sprint" iteration field of the project boards the issues are on.
   - **reviews** lists the PRs that ask your review, yours before your
     teams', with their approvals, author, team, checks, size and your last
     review (`+commits` when commits came after it, `needed` when your
@@ -157,8 +160,18 @@ straight and elpa locations under `~/.config/emacs` and `~/.emacs.d`, or in
   hourly, the teams' members every six hours, and a PR's changed files when
   its head commit moves. A PR is ready to merge once it has them all.
 
+  In the prs view, `c` runs trigger-ci on the PR's local worktree, `m` marks
+  a draft ready for review and `M` turns a PR back into a draft; each asks
+  first. In every view, `a` asks your main Claude session to start a
+  background subagent on the item, with a prompt you type: it is typed into
+  that session's pane as your request, once it is at its prompt, so the
+  session starts the subagent itself and keeps track of it. The main session
+  is the config's `:main-agent` (a name or its start), else the live agent
+  on the repository's default branch that was active last.
+
   Enter jumps to an item's agent or opens it, `o` opens it, `s` starts an
-  agent on it, `/` filters, `R` fetches again and `?` lists the keys. Its
+  agent on it in a pane of its own, `/` filters, `R` fetches again and `?`
+  lists the keys. Its
   hosts are the config's `:github-hosts`, else the repository it runs in,
   else the agents'. It reads the same caches as the agents board (see
   `tools/github.lisp`), so the two open at once cost no extra requests.
@@ -310,6 +323,8 @@ Everything can be set in `~/.config/tool-server/agents.sexp`, one plist:
 ```lisp
 (:repos ("~/work/api")                 ; repositories without agents, for worktrees
  :github-hosts ("github.example.com")  ; gh-status's hosts
+ :priority-label-prefixes ("BW")       ; labels gh-status offers first
+ :main-agent "main"                    ; the session gh-status asks for subagents
  :notify (:needs-you t :github t :budget t :stalled nil :sound "Submarine")
  :cost-alerts (5 15 30)                ; dollars
  :context-alerts (200000 400000 700000) ; tokens

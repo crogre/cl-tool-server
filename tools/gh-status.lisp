@@ -274,7 +274,7 @@ chain, with the issues between as rows of their own."
               for forge = (trow-forge row)
               for above = (gethash (cons (forge-key forge) (trow-number row)) chains)
               for heads = (and (null above) (gethash (cons (forge-key forge) (trow-number row)) roots))
-              when (and (issue-shown-p issue above) (not heads))
+              when (and (issue-shown-p issue above) (not heads) (issue-passes-p board issue))
                 do (let* ((root (first above))
                           (key (if root (list :epic (forge-key forge) (first root)) (list :loose (forge-key forge))))
                           (cell (assoc key groups :test #'equal)))
@@ -369,9 +369,121 @@ issues between it and the root, those shown once, in the order of their numbers.
 (defun issues-info (board)
   (let* ((hosts (tree-hosts board))
          (errors (remove nil (mapcar (lambda (host) (nth-value 1 (issue-chains-of host))) hosts)))
-         (loading (some (lambda (host) (null (cache-get *issue-chains* host))) hosts)))
-    (github-info board (cond (errors (format nil "issues: ~A" (first errors)))
-                             (loading "loading issues…")))))
+         (loading (some (lambda (host) (null (cache-get *issue-chains* host))) hosts))
+         (sprint (board-option board :sprint))
+         (filters (format nil "~@[label ~A · ~]~@[~A · ~]~:[~;done hidden · ~]"
+                          (board-option board :label)
+                          (cond ((eq sprint :none) "no sprint") (sprint sprint))
+                          (board-option board :hide-done))))
+    (github-info board (format nil "~A~@[~A~]" filters
+                               (cond (errors (format nil "issues: ~A" (first errors)))
+                                     (loading "loading issues…"))))))
+
+;;; Filters of the issues view: done issues, a label, a sprint
+
+(defun issue-passes-p (board issue)
+  "Whether ISSUE passes the issues view's filters."
+  (let ((label (board-option board :label))
+        (sprint (board-option board :sprint)))
+    (and (not (and (board-option board :hide-done) (equal (issue-chain-state issue) "CLOSED")))
+         (or (null label) (member label (issue-chain-labels issue) :test #'string=))
+         (cond ((null sprint) t)
+               ((eq sprint :none) (null (issue-chain-sprints issue)))
+               (t (member sprint (issue-chain-sprints issue) :key #'first :test #'string=))))))
+
+(defun board-issues (board)
+  (loop for host in (tree-hosts board) append (issue-chains-of host)))
+
+(defun popular-labels (issues &optional (prefixes (agents-option :priority-label-prefixes '())) (limit 9))
+  "((NAME . COUNT) ...) of the labels on the open ISSUES worth filtering on:
+not those every one has; those that start with one of PREFIXES first (the
+config's :priority-label-prefixes, such as (\"BW\")), then the most used."
+  (let ((open (remove "CLOSED" issues :key #'issue-chain-state :test #'equal))
+        (counts (make-hash-table :test 'equal)))
+    (dolist (issue open)
+      (dolist (label (issue-chain-labels issue)) (incf (gethash label counts 0))))
+    (let ((labels (loop for label being the hash-keys of counts using (hash-value count)
+                        when (< count (length open)) collect (cons label count))))
+      (flet ((bw-p (label) (some (lambda (prefix) (uiop:string-prefix-p prefix label)) prefixes)))
+        (subseq (sort labels (lambda (a b)
+                               (cond ((and (bw-p (car a)) (not (bw-p (car b)))) t)
+                                     ((and (bw-p (car b)) (not (bw-p (car a)))) nil)
+                                     ((/= (cdr a) (cdr b)) (> (cdr a) (cdr b)))
+                                     (t (string< (car a) (car b))))))
+                0 (min limit (length labels)))))))
+
+(defun date-seconds (date)
+  "Unix time of a YYYY-MM-DD DATE, or NIL."
+  (ignore-errors
+   (- (encode-universal-time 0 0 0 (parse-integer date :start 8 :end 10) (parse-integer date :start 5 :end 7)
+                             (parse-integer date :start 0 :end 4) 0)
+      #.(encode-universal-time 0 0 0 1 1 1970 0))))
+
+(defun sprint-when (sprint now)
+  "Whether SPRINT, (TITLE START DAYS PROJECT), is :CURRENT, :NEXT (to come) or :PAST at NOW."
+  (let ((start (date-seconds (or (second sprint) ""))))
+    (cond ((null start) :past)
+          ((> start now) :next)
+          ((< now (+ start (* 86400 (or (third sprint) 0)))) :current)
+          (t :past))))
+
+(defun known-sprints (issues now &optional (limit 8))
+  "The sprints of ISSUES, one each by title: the current first, then those to
+come, soonest first, then the past, latest first; as (TITLE . WHEN)."
+  (let ((sprints '()))
+    (dolist (issue issues)
+      (dolist (sprint (issue-chain-sprints issue))
+        (unless (assoc (first sprint) sprints :test #'string=)
+          (push (list (first sprint) (sprint-when sprint now) (or (second sprint) "")) sprints))))
+    (let ((ordered (append (remove :current sprints :key #'second :test-not #'eq)
+                           (sort (remove :next sprints :key #'second :test-not #'eq) #'string< :key #'third)
+                           (sort (remove :past sprints :key #'second :test-not #'eq) #'string> :key #'third))))
+      (mapcar (lambda (sprint) (cons (first sprint) (second sprint)))
+              (subseq ordered 0 (min limit (length ordered)))))))
+
+(defun choose-label (board)
+  (let ((labels (popular-labels (board-issues board))))
+    (board-choose board
+                  (format nil "label: ~{~A~^  ~}  0 any" (loop for (name . count) in labels for i from 1
+                                                              collect (format nil "~D ~A (~D)" i name count)))
+                  (cons (cons #\0 (lambda () (setf (board-option board :label) nil)))
+                        (loop for (name) in labels for i from 1
+                              collect (let ((name name))
+                                        (cons (digit-char i) (lambda () (setf (board-option board :label) name)))))))))
+
+(defun choose-sprint (board)
+  (let ((sprints (known-sprints (board-issues board) (unix-now))))
+    (board-choose board
+                  (format nil "sprint: ~{~A~^  ~}  n none  0 any"
+                          (loop for (title . when) in sprints for i from 1
+                                collect (format nil "~D ~A~:[~; (current)~]" i title (eq when :current))))
+                  (list* (cons #\0 (lambda () (setf (board-option board :sprint) nil)))
+                         (cons #\n (lambda () (setf (board-option board :sprint) :none)))
+                         (loop for (title) in sprints for i from 1
+                               collect (let ((title title))
+                                         (cons (digit-char i) (lambda () (setf (board-option board :sprint) title)))))))))
+
+(defparameter *issue-filter-bindings*
+  (list
+   (bind '(#\d) "d" "show or hide done issues"
+         :hint (lambda (board row agent)
+                 (declare (ignore row agent))
+                 (if (board-option board :hide-done) "d show done" "d hide done"))
+         :action (lambda (board rows row agent)
+                   (declare (ignore rows row agent))
+                   (setf (board-option board :hide-done) (not (board-option board :hide-done)))
+                   nil))
+   (bind '(#\l) "l" "filter on a label: those of :priority-label-prefixes first, then the most used (0 for any)" :hint "l label"
+         :action (lambda (board rows row agent)
+                   (declare (ignore rows row agent))
+                   (choose-label board)
+                   nil))
+   (bind '(#\S) "S" "filter on a sprint: the current one first (n for none, 0 for any)" :hint "S sprint"
+         :action (lambda (board rows row agent)
+                   (declare (ignore rows row agent))
+                   (choose-sprint board)
+                   nil)))
+  "Keys of the issues view's filters.")
 
 ;;; Reviews
 
@@ -450,6 +562,139 @@ others' PRs with threads waiting on you."
                      when (eq id :direct) sum (length rows))))
     (and (plusp count) (format nil "~D" count))))
 
+;;; Acting on PRs: CI, drafts, and subagents through your main session
+
+(defun row-pr (row)
+  (let ((item (item-of row))) (and item (trow-pr item))))
+
+(defun mark-work-items-stale (pr)
+  "Have the next pass fetch the work items of PR's host again."
+  (let ((items (cache-get *work-items* (first (pr-info-forge pr)))))
+    (when items (setf (work-items-fetched items) 0))))
+
+(defun trigger-ci-on (board row)
+  "Run trigger-ci on the local worktree of ROW's PR, once you say yes."
+  (let* ((item (item-of row))
+         (pr (row-pr row))
+         (dir (and item (trow-worktree item)))
+         (branch (and pr (pr-info-head-ref pr))))
+    (cond ((null pr) (setf (bd-message board) "No PR here"))
+          ((or (null dir) (not (equal (trow-branch item) branch))
+               (not (equal dir (worktree-for board (pr-info-forge pr) (list branch)))))
+           (setf (bd-message board) (format nil "No local worktree has ~A; create one first (grit w)" branch)))
+          (t
+           (board-confirm
+            board (format nil "trigger-ci on #~D: drop the CI-skip markers of ~A and force-push?" (pr-info-number pr) branch)
+            (lambda ()
+              (setf (bd-message board) (format nil "trigger-ci on ~A…" branch))
+              (make-command-thread
+               (lambda ()
+                 (multiple-value-bind (done line) (trigger-ci-in (make-worktree :path dir :branch branch))
+                   (when done (mark-work-items-stale pr))
+                   (setf (bd-message board) (format nil "trigger-ci ~A: ~A" branch line))))
+               :name "gh-status trigger-ci")))))))
+
+(defun set-pr-draft (board pr draft)
+  "Turn PR into a draft, or with DRAFT NIL mark it ready for review, with gh."
+  (destructuring-bind (host owner name) (pr-info-forge pr)
+    (setf (bd-message board) (format nil "~:[Marking #~D ready for review~;Turning #~D into a draft~]…"
+                                     draft (pr-info-number pr)))
+    (make-command-thread
+     (lambda ()
+       (multiple-value-bind (out ok err)
+           (capture-output (append (list "gh" "pr" "ready" (princ-to-string (pr-info-number pr))
+                                         "-R" (format nil "~A/~A/~A" host owner name))
+                                   (and draft (list "--undo")))
+                           :environment (or *client-environment* (sb-ext:posix-environ)))
+         (declare (ignore out))
+         (when ok
+           (setf (pr-info-draft pr) draft)
+           (mark-work-items-stale pr))
+         (setf (bd-message board)
+               (if ok
+                   (format nil "#~D is ~:[ready for review~;a draft~] now" (pr-info-number pr) draft)
+                   (format nil "gh pr ready: ~A" (trim err))))))
+     :name "gh-status pr ready")))
+
+(defun main-agent (board forge)
+  "The session to ask for subagents: the config's :main-agent, else the live
+agent on FORGE's default branch that was active last."
+  (let ((agents (remove-if #'subagent-p (live-agents board)))
+        (name (agents-option :main-agent nil)))
+    (if name
+        (find-if (lambda (agent) (uiop:string-prefix-p name (or (ag-name agent) ""))) agents)
+        (first (sort (remove-if-not (lambda (agent)
+                                      (and (same-forge-p agent forge) (ag-repo agent) (ag-branch agent)
+                                           (equal (ag-branch agent) (default-branch-of (ag-repo agent)))))
+                                    agents)
+                     #'> :key (lambda (agent) (or (ag-active-at agent) (ag-state-since agent) 0)))))))
+
+(defun subagent-request (row prompt)
+  "What the main session is asked to start a subagent on ROW's item with PROMPT."
+  (let* ((pr (trow-pr row))
+         (issue-p (member (trow-kind row) '(:issue :parent))))
+    (format nil "[gh-status] Start a background subagent (Agent tool) on ~:[PR~;issue~] #~D \"~A\" (~A)~@[, branch ~A~]~
+                 ~:[; it has no local worktree yet~;~:*, in the worktree ~A~]. Its task: ~A~
+                 ~%Tell it to report with agent-status --sub, and keep track of it here."
+            issue-p (trow-number row) (one-line (trow-title row) 120) (trow-url row)
+            (and pr (not issue-p) (pr-info-head-ref pr)) (trow-worktree row) (one-line prompt 1500))))
+
+(defun ask-for-subagent (board row)
+  (let* ((item (item-of row))
+         (main (and item (main-agent board (trow-forge item)))))
+    (cond ((null item) (setf (bd-message board) "No item here"))
+          ((null main) (setf (bd-message board) "No main session found; set :main-agent in the config"))
+          (t (board-read-line
+              board (format nil "subagent on #~D, asked of ~A" (trow-number item) (agent-display-name main))
+              (lambda (text)
+                (when (plusp (length (trim text)))
+                  (setf (bd-message board)
+                        (send-agent-message (or (real-agent main) main) :user (subagent-request item text))))))))))
+
+(defparameter *subagent-binding*
+  (bind '(#\a) "a" "ask your main session (the config's :main-agent, else the agent on the repository's main branch) to start a subagent on the item, with a prompt you type"
+        :hint (lambda (board row agent)
+                (declare (ignore board agent))
+                (and (item-of row) "a subagent"))
+        :action (lambda (board rows row agent)
+                  (declare (ignore rows agent))
+                  (ask-for-subagent board row)
+                  nil)))
+
+(defparameter *pr-action-bindings*
+  (list
+   (bind '(#\c) "c" "run trigger-ci on the PR's local worktree: drop its CI-skip markers and force-push (asks first)"
+         :hint (lambda (board row agent)
+                 (declare (ignore board agent))
+                 (and (row-pr row) "c trigger-ci"))
+         :action (lambda (board rows row agent)
+                   (declare (ignore rows agent))
+                   (trigger-ci-on board row)
+                   nil))
+   (bind '(#\m) "m" "mark a draft PR ready for review (asks first)"
+         :hint (lambda (board row agent)
+                 (declare (ignore board agent))
+                 (let ((pr (row-pr row))) (and pr (pr-info-draft pr) "m ready")))
+         :action (lambda (board rows row agent)
+                   (declare (ignore rows agent))
+                   (let ((pr (row-pr row)))
+                     (cond ((null pr) (setf (bd-message board) "No PR here"))
+                           ((not (pr-info-draft pr)) (setf (bd-message board) "Not a draft; M turns it into one"))
+                           (t (board-confirm board (format nil "Mark #~D ready for review?" (pr-info-number pr))
+                                             (lambda () (set-pr-draft board pr nil))))))
+                   nil))
+   (bind '(#\M) "M" "turn a PR ready for review back into a draft (asks first)"
+         :action (lambda (board rows row agent)
+                   (declare (ignore rows agent))
+                   (let ((pr (row-pr row)))
+                     (cond ((null pr) (setf (bd-message board) "No PR here"))
+                           ((pr-info-draft pr) (setf (bd-message board) "Already a draft; m marks it ready"))
+                           (t (board-confirm board (format nil "Turn #~D, ready for review, back into a draft?"
+                                                           (pr-info-number pr))
+                                             (lambda () (set-pr-draft board pr t))))))
+                   nil)))
+  "Keys that act on the PR under the cursor.")
+
 ;;; The views and the command
 
 (register-view
@@ -460,7 +705,7 @@ others' PRs with threads waiting on you."
                     (declare (ignore now))
                     (draw-gh-rows board rows cols height #'pr-line))
             :info (lambda (board) (github-info board))
-            :bindings *item-bindings*)
+            :bindings (append *pr-action-bindings* (list *subagent-binding*) *item-bindings*))
  '*gh-views*)
 
 (register-view
@@ -470,7 +715,7 @@ others' PRs with threads waiting on you."
             :draw (lambda (board rows cols height now)
                     (declare (ignore now))
                     (draw-gh-rows board rows cols height #'issue-line))
-            :bindings *item-bindings*)
+            :bindings (append *issue-filter-bindings* (list *subagent-binding*) *item-bindings*))
  '*gh-views*)
 
 (register-view
@@ -481,7 +726,7 @@ others' PRs with threads waiting on you."
                     (declare (ignore now))
                     (draw-gh-rows board rows cols height #'review-line))
             :info (lambda (board) (github-info board))
-            :bindings *item-bindings*)
+            :bindings (cons *subagent-binding* *item-bindings*))
  '*gh-views*)
 
 (defun cwd-github-host ()

@@ -57,7 +57,9 @@ change, as resolving a thread may leave the PR's updatedAt alone.")
 ;;; DONE and TOTAL counting sub-issues. PRS are the PRs that close it, as
 ;;; PR-INFOs that hold only their number, state, draft, url and forge.
 (defrecord issue-chain number type chain (done 0) (total 0)
-  title url state forge (prs '()))
+  title url state forge (prs '())
+  (labels '())    ; label names
+  (sprints '()))  ; ((TITLE START-DATE DAYS PROJECT) ...), the iteration of each project board it is on
 
 (defcache *pr-details* "(FORGE-KEY . NUMBER) -> PR-INFO.")
 (defcache *work-items* "Host -> WORK-ITEMS.")
@@ -271,7 +273,11 @@ an error message if a needed one failed, and the aliases of the involved ones th
 (defparameter *chain-variants*
   '(("issueType { name } subIssuesSummary { total completed }"
      . "closedByPullRequestsReferences(first: 5, includeClosedPrs: true) {
-          nodes { number state isDraft url repository { nameWithOwner } } }")
+          nodes { number state isDraft url repository { nameWithOwner } } }
+       labels(first: 20) { nodes { name } }
+       projectItems(first: 5) { nodes { project { title }
+         sprint: fieldValueByName(name: \"Sprint\") {
+           ... on ProjectV2ItemFieldIterationValue { title startDate duration } } } }")
     ("issueType { name }" . "")
     ("" . ""))
   "Fields of every issue and of yours alone, tried in turn, as older GitHub
@@ -313,6 +319,13 @@ above each, with the fields of VARIANT, an entry of *CHAIN-VARIANTS*."
                          :forge forge
                          :done (or (jget node "subIssuesSummary" "completed") 0)
                          :total (or (jget node "subIssuesSummary" "total") 0)
+                         :labels (loop for label in (jget node "labels" "nodes")
+                                       when (jget label "name") collect (jget label "name"))
+                         :sprints (loop for item in (jget node "projectItems" "nodes")
+                                        for sprint = (jget item "sprint")
+                                        when (jget sprint "title")
+                                          collect (list (jget sprint "title") (jget sprint "startDate")
+                                                        (jget sprint "duration") (jget item "project" "title")))
                          :prs (loop for pr in (jget node "closedByPullRequestsReferences" "nodes")
                                     for pr-forge = (name-with-owner-forge
                                                     host (or (jget pr "repository" "nameWithOwner") ""))

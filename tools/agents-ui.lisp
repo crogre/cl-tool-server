@@ -45,7 +45,10 @@
   chosen closed
   (views '*views*)      ; the symbol whose value lists the board's views
   (title "agents")      ; the name at the left of the top bar
-  hosts)                ; the GitHub hosts of its work, or NIL for those of the agents
+  hosts                 ; the GitHub hosts of its work, or NIL for those of the agents
+  choice                ; (TEXT . ((KEY . FUNCTION) ...)): the next key picks one, any other cancels
+  input                 ; (LABEL TEXT FUNCTION): a line being typed, FUNCTION called with it on enter
+  (options '()))        ; a plist of the views' own settings, such as filters
 
 ;;; A row of a list of work: an issue, a PR, a review thread, an issue above
 ;;; yours, or an agent's branch, with the agents on it. DEPTH nests it under
@@ -1216,11 +1219,35 @@ a plist of the same shape, replaces any of them.")
   (let ((hint (binding-hint binding)))
     (if (functionp hint) (funcall hint board row agent) hint)))
 
+(defun board-choose (board text choices)
+  "Show TEXT in the status bar; the next key runs the function CHOICES, ((KEY
+. FUNCTION) ...), pair with it, and any other key cancels."
+  (setf (bd-choice board) (cons text choices)))
+
+(defun board-confirm (board question function)
+  "Ask QUESTION; run FUNCTION only when the answer is y."
+  (board-choose board (format nil "~A  (y/n)" question) (list (cons #\y function))))
+
+(defun board-read-line (board label function)
+  "Read a line in the status bar after LABEL; enter calls FUNCTION with it, esc drops it."
+  (setf (bd-input board) (list label "" function)))
+
+(defun board-option (board key &optional default)
+  (getf (bd-options board) key default))
+
+(defun (setf board-option) (value board key)
+  (setf (getf (bd-options board) key) value))
+
 (defun board-status (board rows)
   (let* ((row (selected-row board rows))
          (agent (selected-agent board rows))
          (view (board-view board)))
-    (cond ((bd-editing board) (format nil " filter: ~A▏  (enter keep, esc drop)" (bd-filter board)))
+    (cond ((bd-choice board) (format nil " ~A" (car (bd-choice board))))
+          ((bd-input board)
+           (destructuring-bind (label text function) (bd-input board)
+             (declare (ignore function))
+             (format nil " ~A: ~A▏  (enter send, esc cancel)" label text)))
+          ((bd-editing board) (format nil " filter: ~A▏  (enter keep, esc drop)" (bd-filter board)))
           ((bd-reply board)
            (format nil " reply to ~A: ~A▏  (enter send, esc cancel)"
                    (and agent (ag-name agent)) (bd-reply board)))
@@ -1317,9 +1344,22 @@ return true to leave."
       (let ((*key* key))
         (funcall (binding-action binding) board rows row agent)))))
 
+(defun board-choice-key (board key)
+  "Run the function the pending choice pairs with KEY, if any; the choice ends either way."
+  (let ((entry (assoc key (cdr (bd-choice board)))))
+    (setf (bd-choice board) nil (bd-message board) nil)
+    (when entry (funcall (cdr entry)))))
+
 (defun board-text-key (board key rows)
-  "Handle KEY while typing a filter or a reply."
-  (cond ((bd-editing board)
+  "Handle KEY while typing a filter, a reply or another line."
+  (cond ((bd-input board)
+         (destructuring-bind (label text function) (bd-input board)
+           (case key
+             (:enter (setf (bd-input board) nil) (funcall function text))
+             (:escape (setf (bd-input board) nil))
+             (t (let ((new (line-edit text key)))
+                  (when new (setf (bd-input board) (list label new function))))))))
+        ((bd-editing board)
          (case key
            (:enter (setf (bd-editing board) nil))
            (:escape (setf (bd-filter board) (bd-editing board) (bd-editing board) nil))
@@ -1383,7 +1423,8 @@ return true to leave."
       (let ((key (read-key (bd-terminal board) *board-tick-ms*)))
         (cond ((null key))
               ((bd-help board) (help-key board key))
-              ((or (bd-editing board) (bd-reply board)) (board-text-key board key rows))
+              ((bd-choice board) (board-choice-key board key))
+              ((or (bd-input board) (bd-editing board) (bd-reply board)) (board-text-key board key rows))
               ((board-key board key rows) (return)))))))
 
 (defun agents-ui (view &key (views '*views*) (title "agents") hosts folded)
